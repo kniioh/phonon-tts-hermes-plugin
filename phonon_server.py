@@ -23,6 +23,7 @@ import os
 import sys
 import threading
 import wave
+from collections import OrderedDict
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -117,8 +118,18 @@ def _resolve(voice, voice_catalog, cwd=None):
 
 
 class Worker:
-    def __init__(self):
-        self.engines = {}  # ctor-key (conditions excluded) -> ptts.TTS
+    def __init__(self, max_engines=None):
+        # LRU resident-engine cap: RSS is per-engine runtime (~426 MB for
+        # one q8 engine), not weight size, so unbounded ctor keys grow
+        # the daemon without bound. PHONON_MAX_ENGINES (daemon env) sets
+        # it; default 2. An evicted engine reloads on next use (~1 s).
+        if max_engines is None:
+            try:
+                max_engines = int(os.environ.get("PHONON_MAX_ENGINES") or 2)
+            except ValueError:
+                max_engines = 2
+        self.max_engines = max(1, max_engines)
+        self.engines = OrderedDict()  # ctor-key (conditions excluded) -> ptts.TTS, LRU-first
         self.lock = threading.Lock()  # inference is not re-entrant; serialize renders
         # Daemon-wide thread policy, captured from the first render's
         # request (0 = native default). Set once, before any engine loads.
@@ -126,16 +137,28 @@ class Worker:
         self._threads_set = False
 
     def _engine(self, ctor):
+        # Callers hold self.lock (synth); eviction therefore happens
+        # under the render lock, never mid-render on another engine.
         key = json.dumps({k: v for k, v in ctor.items() if k != "conditions"}, sort_keys=True)
-        if key not in self.engines:
-            import ptts
-            work = dict(ctor)  # never mutate caller's ctor: conditions must survive for set_conditions
-            model = work.pop("model")
-            work.pop("conditions", None)
-            tts = ptts.TTS(model, **work)
-            if os.environ.get("PHONON_TRACE"):
-                print(f"engine {id(tts)}", file=sys.stderr, flush=True)
-            self.engines[key] = tts
+        if key in self.engines:
+            self.engines.move_to_end(key)  # reuse hit: now most-recently-used
+            return self.engines[key]
+        import ptts
+        work = dict(ctor)  # never mutate caller's ctor: conditions must survive for set_conditions
+        model = work.pop("model")
+        work.pop("conditions", None)
+        tts = ptts.TTS(model, **work)
+        if os.environ.get("PHONON_TRACE"):
+            print(f"engine {id(tts)}", file=sys.stderr, flush=True)
+        self.engines[key] = tts
+        while len(self.engines) > self.max_engines:
+            _, evicted = self.engines.popitem(last=False)  # least-recently-used
+            close = getattr(evicted, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass  # eviction must not fail the render that triggered it
         return self.engines[key]
 
     def handle(self, op, payload):

@@ -205,12 +205,17 @@ cosmetic: the same sentence renders byte-differently with `all` vs
 | `temperature` | `0.3` | How steady vs expressive. Lower = steadier, higher = more expressive. |
 | `seed` | `0` (= off) | A fixed seed makes renders repeatable: same text + settings ⇒ same duration, sound within ≤1 LSB of identical (not guaranteed byte-identical). |
 | `cfg_coef` | `0` (= off) | Only sent when non-zero. For catalog/default voices, ptts needs the voice's source audio, so use this only with cloned voices. |
-| `quant` | `q8` | Which weight format to use. `q8` (default) and `q4k` run on CPU; `none` uses the standard weights (for GPU). |
+| `quant` | `q8` | Which weight format to use. `q8` (default) and `q4k` run on CPU; `none` uses the standard weights (for GPU). `q4k` steady-state latency is equal to `q8` and its disk footprint is only ~15% smaller, so `q8` stays the default. |
 | `lang` | `""` (auto) | Which language the text is in. Blank guesses from the model name (`phonon-40m-fr` → French, otherwise English). `none` = speak the text exactly as written (disables rewrites). |
 | `threads` | `0` (= default) | CPU threads for the model. |
 | `voice_catalog` | `""` (ptts default) | Where to look up voices: an `hf://owner/name[@rev]` catalog or a local JSONL/folder. Blank uses ptts' pinned default (165 voices). |
 | `device` | `""` (= auto) | Where to run: `auto`, `cpu`, `metal`, `cuda`, `vulkan`. Blank = automatic. |
 | `voice_compatible` | `false` | On: the gateway turns renders into voice bubbles (Telegram-style) instead of audio attachments. |
+
+Larger `40m` checkpoints trade memory for quality: each resident engine
+costs roughly the same per-engine runtime regardless of weight size, so
+the daemon keeps at most 2 engines resident (daemon env
+`PHONON_MAX_ENGINES`, default 2) and evicts the least-recently-used one.
 
 Per-reply overrides (top-level `tts.voice` / `tts.model` /
 `tts.speed`) win over the settings.
