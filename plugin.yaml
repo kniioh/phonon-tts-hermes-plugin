@@ -65,7 +65,7 @@ config_schema:
     type: int
     default: 0
     label: CPU threads
-    description: "Threads for tensor ops (0 = ptts default, one per logical core)."
+    description: "Daemon-wide CPU thread pool, set once before the first model loads (0 = ptts default, one per logical core). Later profiles share the first render's value."
   voice_catalog:
     type: str
     default: ""

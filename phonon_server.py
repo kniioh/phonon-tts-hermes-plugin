@@ -81,8 +81,12 @@ def _resolve(voice, voice_catalog, cwd=None):
         if len(entries) > 1:
             if all(_is_direct(e, cwd) for e in entries):
                 return str(blend_voices([{**e, "voice": _abs(e["voice"])} for e in entries])), True, None
+            # Mixed blend: normalize every existing direct file against the
+            # caller's cwd before dispatching, else the blender resolves
+            # it under the daemon's cwd (wrong file, or BlendError).
+            norm = [{**e, "voice": _abs(e["voice"])} if _is_direct(e, cwd) else e for e in entries]
             cat = resolve_catalog(voice_catalog)
-            return str(blend_voices(entries, catalog=cat)), True, cat.forward
+            return str(blend_voices(norm, catalog=cat)), True, cat.forward
         voice = str(entries[0]["voice"])
     if voice.endswith(".safetensors") and _is_direct({"voice": voice}, cwd):
         return _abs(voice), False, None
@@ -108,6 +112,10 @@ class Worker:
     def __init__(self):
         self.engines = {}  # ctor-key (conditions excluded) -> ptts.TTS
         self.lock = threading.Lock()  # inference is not re-entrant; serialize renders
+        # Daemon-wide thread policy, captured from the first render's
+        # request (0 = native default). Set once, before any engine loads.
+        self._threads = 0
+        self._threads_set = False
 
     def _engine(self, ctor):
         key = json.dumps({k: v for k, v in ctor.items() if k != "conditions"}, sort_keys=True)
@@ -147,10 +155,15 @@ class Worker:
                 kwargs = dict(payload["kwargs"])
                 if forward and "voice_catalog" not in ctor:
                     ctor["voice_catalog"] = forward
-                if payload.get("threads"):
-                    ptts.set_num_threads(payload["threads"])
-                else:
-                    ptts.set_num_threads(0)  # reset: a prior profile's setting must not leak
+                # Daemon-wide thread policy only: ptts/xn builds the native
+                # pool once at first model load, so per-request threads
+                # only change the reported preference, not the pool.
+                # Set it once, before any engine loads; requests that omit
+                # threads use the daemon default (native, 0).
+                if not self._threads_set:
+                    self._threads = payload.get("threads") or 0
+                    ptts.set_num_threads(self._threads)
+                    self._threads_set = True
                 tts = self._engine(ctor)
                 if "conditions" in ctor:
                     tts.set_conditions(ctor["conditions"])

@@ -64,6 +64,9 @@ class ServiceConfig:
     port: int = DEFAULT_PORT
     service_dir: Path = DEFAULT_SERVICE_DIR
     label: str = DEFAULT_LABEL
+    # Test seam: override the descriptor location so tests never touch
+    # the real ~/Library/LaunchAgents or XDG unit directory.
+    descriptor_dir: Optional[Path] = None
     
 
     @property
@@ -81,13 +84,10 @@ class ServiceConfig:
         the venv, because pyvenv.cfg is looked up next to the path it was started from."""
         return self.service_dir / ".venv" / "bin" / "phonon-tts"
 
-    @property
-    def hf_home(self) -> Path:
-        return self.service_dir / "hf-home"
 
     @property
     def plist_path(self) -> Path:
-        return Path.home() / "Library" / "LaunchAgents" / f"{self.label}.plist"
+        return (self.descriptor_dir or (Path.home() / "Library" / "LaunchAgents")) / f"{self.label}.plist"
 
     @property
     def unit_name(self) -> str:
@@ -95,7 +95,7 @@ class ServiceConfig:
 
     @property
     def unit_path(self) -> Path:
-        return _xdg_dir("XDG_CONFIG_HOME", ".config") / "systemd" / "user" / self.unit_name
+        return (self.descriptor_dir or (_xdg_dir("XDG_CONFIG_HOME", ".config") / "systemd" / "user")) / self.unit_name
 
     @property
     def service_file(self) -> Path:
@@ -278,33 +278,50 @@ def restart(cfg: ServiceConfig, run: Runner = subprocess.run) -> None:
     run(["launchctl", "bootstrap", _domain(), str(cfg.plist_path)], check=True, capture_output=True)
 
 
+def _wait_absent_linux(cfg, run, attempts=10) -> bool:
+    """Only positively confirmed inactive counts: rc 0 on is-active means
+    active, non-zero means inactive; any other output (reloading,
+    deactivating, bus error) is unknown and must fail closed."""
+    for _ in range(attempts):
+        r = run(["systemctl", "--user", "is-active", cfg.unit_name], check=False, capture_output=True)
+        if r.returncode != 0 and r.stdout.decode(errors="replace").strip() == "inactive":
+            return True
+        _sleep(0.3)
+    return False
+
+
+def _wait_absent_darwin(cfg, run, attempts=10) -> bool:
+    """bootout is async: poll `print` until the job is positively absent
+    (rc != 0) AND the probe is a clean not-loaded result. Only rc != 0
+    counts, so a permission error still fails closed."""
+    target = f"{_domain()}/{cfg.label}"
+    for _ in range(attempts):
+        if run(["launchctl", "print", target], check=False, capture_output=True).returncode != 0:
+            return True
+        _sleep(0.3)
+    return False
+
+
 def uninstall(cfg: ServiceConfig, purge: bool = False, run: Runner = subprocess.run) -> None:
     # A failed stop must not report success or delete the descriptor/data
-    # while the job may still be active. Verify the postcondition: a
-    # non-zero stop is only acceptable if the job is already absent.
+    # while the job may still be active. Preflight the purge target, then
+    # stop and positively verify absence before deleting anything.
+    if purge and cfg.service_dir.resolve() != DEFAULT_SERVICE_DIR.resolve():
+        raise RuntimeError(f"refusing to purge unexpected service_dir {cfg.service_dir}")
     if _linux():
-        stopped = run(["systemctl", "--user", "disable", "--now", cfg.unit_name], check=False, capture_output=True).returncode == 0
-        if not stopped:
-            active = run(["systemctl", "--user", "is-active", cfg.unit_name], check=False, capture_output=True)
-            stopped = active.stdout.decode(errors="replace").strip() != "active"
-        if not stopped:
-            raise RuntimeError(f"daemon stop failed for {cfg.unit_name}; leaving service files in place")
+        run(["systemctl", "--user", "disable", "--now", cfg.unit_name], check=False, capture_output=True)
+        if not _wait_absent_linux(cfg, run):
+            raise RuntimeError(f"daemon stop unverified for {cfg.unit_name}; leaving service files in place")
         cfg.unit_path.unlink(missing_ok=True)
         run(["systemctl", "--user", "daemon-reload"], check=False, capture_output=True)
     else:
-        target = f"{_domain()}/{cfg.label}"
-        stopped = run(["launchctl", "bootout", target], check=False, capture_output=True).returncode == 0
-        if not stopped:
-            stopped = run(["launchctl", "print", target], check=False, capture_output=True).returncode != 0
-        if not stopped:
-            raise RuntimeError(f"daemon stop failed for {cfg.label}; leaving service files in place")
+        run(["launchctl", "bootout", f"{_domain()}/{cfg.label}"], check=False, capture_output=True)
+        if not _wait_absent_darwin(cfg, run):
+            raise RuntimeError(f"daemon stop unverified for {cfg.label}; leaving service files in place")
         if cfg.plist_path.exists():
             cfg.plist_path.unlink()
-    if purge:
-        if cfg.service_dir.resolve() != DEFAULT_SERVICE_DIR.resolve():
-            raise RuntimeError(f"refusing to purge unexpected service_dir {cfg.service_dir}")
-        if cfg.service_dir.exists():
-            shutil.rmtree(cfg.service_dir)
+    if purge and cfg.service_dir.exists():
+        shutil.rmtree(cfg.service_dir)
 
 
 def health(cfg: ServiceConfig, timeout: float = 2.0) -> Optional[dict]:

@@ -691,7 +691,7 @@ def test_f2_forced_interleaving_list_voices_release(monkeypatch):
 # ---- daemon: service rendering + HTTP shape + stream ---------------------------------
 def test_service_plist_and_unit_render(tmp_path):
     from phonon_tts import phonon_service as svc
-    cfg = svc.ServiceConfig(port=8771, service_dir=tmp_path / "svc")
+    cfg = svc.ServiceConfig(port=8771, service_dir=tmp_path / "svc", descriptor_dir=tmp_path / "desc")
     plist = svc.render_plist(cfg)
     assert "dev.hermes.phonon-tts" in plist and "phonon_server.py" in plist
     assert "--port" in plist and "8771" in plist and "HF_HUB_OFFLINE" not in plist
@@ -764,7 +764,8 @@ def test_uninstall_failed_stop_keeps_descriptor(monkeypatch, tmp_path):
     import subprocess as sp
     from phonon_tts import phonon_service as svc
     monkeypatch.setattr(svc, "_linux", lambda: False)
-    cfg = svc.ServiceConfig(port=8771, service_dir=tmp_path / "svc")
+    cfg = svc.ServiceConfig(port=8771, service_dir=tmp_path / "svc", descriptor_dir=tmp_path / "desc")
+    cfg.plist_path.parent.mkdir(parents=True, exist_ok=True)
     cfg.plist_path.write_text("x")
     def run(cmd, **kw):
         # bootout fails, print still shows job loaded
@@ -777,7 +778,8 @@ def test_uninstall_already_absent_succeeds(monkeypatch, tmp_path):
     import subprocess as sp
     from phonon_tts import phonon_service as svc
     monkeypatch.setattr(svc, "_linux", lambda: False)
-    cfg = svc.ServiceConfig(port=8771, service_dir=tmp_path / "svc")
+    cfg = svc.ServiceConfig(port=8771, service_dir=tmp_path / "svc", descriptor_dir=tmp_path / "desc")
+    cfg.plist_path.parent.mkdir(parents=True, exist_ok=True)
     cfg.plist_path.write_text("x")
     def run(cmd, **kw):  # bootout fails, print confirms absent
         return sp.CompletedProcess(cmd, 1, stdout=b"", stderr=b"")
