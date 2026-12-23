@@ -85,12 +85,12 @@ config_schema:
     type: int
     default: 8771
     label: Daemon port
-    description: "Loopback port of the always-on Phonon daemon (`hermes phonon install`). Must match the installed service; changing it requires reinstalling the service."
+    description: "Loopback port of the always-on Phonon daemon. Change it, then run `hermes phonon restart` — the service is re-rendered with the new port (no reinstall needed)."
   service_dir:
     type: str
     default: ""
     label: Daemon service directory
-    description: "Directory holding the daemon venv, server copy and HF cache. Empty = the shared default (~/Library/Application Support/hermes-phonon-tts on macOS, ~/.local/share/hermes-phonon-tts on Linux)."
+    description: "Directory holding the daemon venv, server copy and HF cache. Empty = the shared default (~/Library/Application Support/hermes-phonon-tts on macOS, ~/.local/share/hermes-phonon-tts on Linux). Changing it requires `hermes phonon install` (rebuilds the venv there); `restart` alone does not move it."
   idle_evict_seconds:
     type: int
     default: 900
