@@ -30,6 +30,7 @@ config_schema:
     type: str
     default: all
     label: Word rewrites
+    choices: [all, default, none]
     description: "How text is tidied before speaking (numbers, currency, codes, emails, abbreviations...). Default: all (also reads phones, times, and dates aloud, e.g. '3:30 pm'). Options: all, default (tidies only the basic set), none (exactly as written), or comma-separated rule names. No effect with lang: none."
   speed:
     type: float
@@ -55,6 +56,7 @@ config_schema:
     type: str
     default: q8
     label: Quantization
+    choices: [q8, q4k, none]
     description: "Which weight format to use. Default: q8. Options: q8, q4k (both run on CPU, which beats Metal on these small models), or none (standard weights, for GPU)."
   lang:
     type: str
@@ -75,6 +77,7 @@ config_schema:
     type: str
     default: ""
     label: Device
+    choices: ["", auto, cpu, metal, cuda, vulkan]
     description: "Where to run. Default: blank (automatic; q8/q4k pin it to CPU). Options: auto, cpu, metal, cuda, vulkan."
   voice_compatible:
     type: bool
