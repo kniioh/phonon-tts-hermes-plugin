@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 import tempfile
 import threading
@@ -258,16 +257,15 @@ class PhononTTSProvider(TTSProvider):
         if chosen.endswith(".safetensors") and Path(chosen).is_file():
             return chosen  # direct path: no catalog/Hub lookup
         if catalog is not None:
-            if catalog.repo:
-                if (chosen != DEFAULT_VOICE and not chosen.endswith(_VOICE_PATHISH)
-                        and "/" not in chosen and chosen not in catalog.manifest):
-                    raise PhononError(f"unknown Phonon voice {chosen!r}: not in pinned "
-                                      f"catalog {catalog.pinned} and not the checkpoint's "
-                                      f"'{DEFAULT_VOICE}' voice")
-            elif (chosen != DEFAULT_VOICE and not chosen.endswith(_VOICE_PATHISH)
-                    and "/" not in chosen and chosen not in catalog.index):
-                raise PhononError(f"unknown Phonon voice {chosen!r}: not in local "
-                                  f"catalog {catalog.forward!r} (missing or escaping child)")
+            names = catalog.manifest if catalog.repo else set(catalog.index)
+            if (chosen != DEFAULT_VOICE and not chosen.endswith(_VOICE_PATHISH)
+                    and "/" not in chosen and chosen not in names):
+                raise PhononError(
+                    f"unknown Phonon voice {chosen!r}: not in pinned "
+                    f"catalog {catalog.pinned} and not the checkpoint's "
+                    f"'{DEFAULT_VOICE}' voice" if catalog.repo else
+                    f"unknown Phonon voice {chosen!r}: not in local "
+                    f"catalog {catalog.forward!r} (missing or escaping child)")
             return chosen
         catalog_entries = self.list_voices()
         if (catalog_entries and chosen != DEFAULT_VOICE and not chosen.endswith(_VOICE_PATHISH)

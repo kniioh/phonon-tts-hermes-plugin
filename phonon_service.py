@@ -13,6 +13,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -278,16 +279,23 @@ def restart(cfg: ServiceConfig, run: Runner = subprocess.run) -> None:
     run(["launchctl", "bootstrap", _domain(), str(cfg.plist_path)], check=True, capture_output=True)
 
 
+def _poll_absent(check, attempts=10) -> bool:
+    """Poll ``check`` (True = positively absent) until absent; fail closed."""
+    for _ in range(attempts):
+        if check():
+            return True
+        _sleep(0.3)
+    return False
+
+
 def _wait_absent_linux(cfg, run, attempts=10) -> bool:
     """Only positively confirmed inactive counts: rc 0 on is-active means
     active, non-zero means inactive; any other output (reloading,
     deactivating, bus error) is unknown and must fail closed."""
-    for _ in range(attempts):
+    def absent():
         r = run(["systemctl", "--user", "is-active", cfg.unit_name], check=False, capture_output=True)
-        if r.returncode != 0 and r.stdout.decode(errors="replace").strip() == "inactive":
-            return True
-        _sleep(0.3)
-    return False
+        return r.returncode != 0 and r.stdout.decode(errors="replace").strip() == "inactive"
+    return _poll_absent(absent, attempts)
 
 
 def _wait_absent_darwin(cfg, run, attempts=10) -> bool:
@@ -302,13 +310,11 @@ def _wait_absent_darwin(cfg, run, attempts=10) -> bool:
     # label and this GUI domain, not a bare prefix or a near-miss.
     uid = os.getuid()  # _domain() is `gui/<uid>`; the diagnostic says `for user gui: <uid>`
     expected = f'Could not find service "{cfg.label}" in domain for user gui: {uid}'
-    for _ in range(attempts):
+    def absent():
         r = run(["launchctl", "print", target], check=False, capture_output=True)
-        if r.returncode == 113 and expected in [
-            line.strip() for line in r.stderr.decode(errors="replace").splitlines()]:
-            return True
-        _sleep(0.3)
-    return False
+        return r.returncode == 113 and expected in [
+            line.strip() for line in r.stderr.decode(errors="replace").splitlines()]
+    return _poll_absent(absent, attempts)
 
 
 def uninstall(cfg: ServiceConfig, purge: bool = False, run: Runner = subprocess.run) -> None:
@@ -342,18 +348,17 @@ def health(cfg: ServiceConfig, timeout: float = 2.0) -> Optional[dict]:
 
 
 def status(cfg: ServiceConfig, run: Runner = subprocess.run) -> dict:
+    common = {"service_dir": str(cfg.service_dir), "base_url": cfg.base_url,
+              "log": str(cfg.log_path), "health": health(cfg)}
     if _linux():
         active = run(["systemctl", "--user", "is-active", "--quiet", cfg.unit_name],
                      check=False, capture_output=True).returncode == 0
-        return {"systemd_unit": cfg.unit_name, "systemd_active": active, "unit_file": str(cfg.unit_path),
-                "service_dir": str(cfg.service_dir), "base_url": cfg.base_url, "log": str(cfg.log_path),
-                "health": health(cfg)}
+        return {"systemd_unit": cfg.unit_name, "systemd_active": active,
+                "unit_file": str(cfg.unit_path), **common}
     loaded = run(["launchctl", "print", f"{_domain()}/{cfg.label}"], check=False, capture_output=True).returncode == 0
-    return {"launchd_label": cfg.label, "launchd_loaded": loaded, "plist": str(cfg.plist_path),
-            "service_dir": str(cfg.service_dir), "base_url": cfg.base_url, "log": str(cfg.log_path),
-            "health": health(cfg)}
+    return {"launchd_label": cfg.label, "launchd_loaded": loaded,
+            "plist": str(cfg.plist_path), **common}
 
 
 def _sleep(seconds: float) -> None:
-    import time
     time.sleep(seconds)

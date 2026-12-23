@@ -30,7 +30,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from blend import BlendError, blend_voices, effective_voice_catalog, resolve_catalog  # noqa: E402
+from blend import blend_voices, effective_voice_catalog, resolve_catalog  # noqa: E402
 
 SAMPLE_RATE = 24000
 MAX_BODY_BYTES = 1024 * 1024
@@ -45,13 +45,29 @@ class PhononError(RuntimeError):
 # imported at module top so client and daemon parse identically).
 
 
+def _abs(v, cwd=None):
+    p = Path(v)
+    return str(p if p.is_absolute() else (Path(cwd) / p if cwd else p))
+
+
 def _is_direct(entry, cwd=None):
     """Direct .safetensors file? Relative paths resolve against the
     caller's cwd (forwarded in the request), not the daemon's."""
-    p = Path(str(entry["voice"]))
-    if not p.is_absolute() and cwd:
-        p = Path(cwd) / p
-    return str(entry["voice"]).endswith(".safetensors") and p.is_file()
+    return str(entry["voice"]).endswith(".safetensors") and Path(_abs(entry["voice"], cwd)).is_file()
+
+
+def _check_known(cat, voice, *, explicit):
+    """Named (non-path, non-default) voices must be in the catalog."""
+    if voice == "default" or voice.endswith((".safetensors", ".wav", ".mp3", ".flac", ".ogg")) or "/" in voice:
+        return
+    names = cat.manifest if cat.repo else set(cat.index)
+    if voice in names:
+        return
+    if explicit:
+        raise PhononError(f"unknown Phonon voice {voice!r}: not in pinned catalog {cat.pinned or cat.forward!r}")
+    if cat.repo:
+        raise PhononError(f"unknown Phonon voice {voice!r}: not in pinned catalog {cat.pinned}")
+    raise PhononError(f"unknown Phonon voice {voice!r}: not in local catalog")
 
 
 def _resolve(voice, voice_catalog, cwd=None):
@@ -65,38 +81,28 @@ def _resolve(voice, voice_catalog, cwd=None):
     daemon's, and are absolutized before returning so the daemon's later
     file reads hit the same file.
     """
-    def _abs(v):
-        p = Path(v)
-        return str(p if p.is_absolute() else (Path(cwd) / p if cwd else p))
     if "+" in voice or ":" in voice:
         entries = parse_voice_string(voice)
         if len(entries) > 1:
             if all(_is_direct(e, cwd) for e in entries):
-                return str(blend_voices([{**e, "voice": _abs(e["voice"])} for e in entries])), True, None
+                return str(blend_voices([{**e, "voice": _abs(e["voice"], cwd)} for e in entries])), True, None
             # Mixed blend: normalize every existing direct file against the
             # caller's cwd before dispatching, else the blender resolves
             # it under the daemon's cwd (wrong file, or BlendError).
-            norm = [{**e, "voice": _abs(e["voice"])} if _is_direct(e, cwd) else e for e in entries]
+            norm = [{**e, "voice": _abs(e["voice"], cwd)} if _is_direct(e, cwd) else e for e in entries]
             cat = resolve_catalog(voice_catalog)
             return str(blend_voices(norm, catalog=cat)), True, cat.forward
         voice = str(entries[0]["voice"])
     if voice.endswith(".safetensors") and _is_direct({"voice": voice}, cwd):
-        return _abs(voice), False, None
+        return _abs(voice, cwd), False, None
     if voice_catalog:
         cat = resolve_catalog(voice_catalog)  # raises on missing/invalid explicit catalog
-        if voice != "default" and not voice.endswith((".safetensors", ".wav", ".mp3", ".flac", ".ogg")) and "/" not in voice:
-            names = cat.manifest if cat.repo else set(cat.index)
-            if voice not in names:
-                raise PhononError(f"unknown Phonon voice {voice!r}: not in pinned catalog {cat.pinned or cat.forward!r}")
+        _check_known(cat, voice, explicit=True)
         return voice, False, cat.forward
     if voice == "default":
         return voice, False, None
     cat = resolve_catalog(None)  # ptts pinned default
-    if cat.repo:
-        if voice not in cat.manifest and not voice.endswith((".safetensors", ".wav", ".mp3", ".flac", ".ogg")) and "/" not in voice:
-            raise PhononError(f"unknown Phonon voice {voice!r}: not in pinned catalog {cat.pinned}")
-    elif voice not in cat.index and not voice.endswith((".safetensors", ".wav", ".mp3", ".flac", ".ogg")) and "/" not in voice:
-        raise PhononError(f"unknown Phonon voice {voice!r}: not in local catalog")
+    _check_known(cat, voice, explicit=False)
     return voice, False, cat.forward
 
 
