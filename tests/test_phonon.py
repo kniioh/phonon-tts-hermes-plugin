@@ -271,6 +271,29 @@ def test_parse_voice_string():
         {"voice": "Brooklyn", "weight": 1.0}, {"voice": "Zoey", "weight": 1.0}]
 
 
+def test_relative_path_with_weight_parses_as_single_direct(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    d = tmp_path / "voices"; d.mkdir()
+    (d / "direct.safetensors").write_bytes(b"x")
+    prov = make_provider()
+    monkeypatch.setattr(prov, "_catalog", lambda: (_ for _ in ()).throw(AssertionError("catalog resolved")))
+    chosen, is_blend, _cat = prov._resolve_voice("./voices/direct.safetensors:1")
+    assert chosen == "./voices/direct.safetensors" and not is_blend
+
+
+def test_relative_blend_string_parses_not_file(tmp_path, monkeypatch):
+    import numpy as np
+    from safetensors.numpy import save_file
+    monkeypatch.chdir(tmp_path)
+    d = tmp_path / "voices"; d.mkdir()
+    save_file({"speaker_wavs": np.zeros((1, 512, 125), dtype=np.float32)}, str(d / "A.safetensors"))
+    save_file({"speaker_wavs": np.zeros((1, 512, 125), dtype=np.float32)}, str(d / "B.safetensors"))
+    prov = make_provider()
+    monkeypatch.setattr(prov, "_catalog", lambda: (_ for _ in ()).throw(AssertionError("catalog resolved")))
+    chosen, is_blend, _cat = prov._resolve_voice("./voices/A.safetensors:0.7+./voices/B.safetensors:0.3")
+    assert is_blend and chosen.endswith(".safetensors") and "+" not in chosen
+
+
 # ---- cold catalogs (mocked HF) ------------------------------------------------------------------
 
 def _mock_hf(monkeypatch, tmp_path):

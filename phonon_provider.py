@@ -182,7 +182,7 @@ class PhononTTSProvider(TTSProvider):
 
     def _voice(self, voice: Optional[str] = None, *, catalog: Catalog | None = None) -> str:
         chosen = (voice or self._setting("voice", None) or DEFAULT_VOICE).strip()
-        if "+" in chosen or (":" in chosen and not chosen.startswith(".")):
+        if "+" in chosen or ":" in chosen:
             entries = parse_voice_string(chosen)
             if len(entries) > 1:
                 try:
@@ -237,7 +237,7 @@ class PhononTTSProvider(TTSProvider):
         voice; 2+ entries blend into a cached .safetensors (still precomputed,
         so CFG stays 1.0-only — see _cfg_coef)."""
         raw = (voice or self._setting("voice", None) or DEFAULT_VOICE).strip()
-        entries = parse_voice_string(raw) if ("+" in raw or (":" in raw and not raw.startswith("."))) else None
+        entries = parse_voice_string(raw) if ("+" in raw or ":" in raw) else None
         # One classification decides catalog resolution: direct .safetensors paths
         # and the checkpoint `default` need no catalog; everything else does.
         # An explicit voice_catalog still resolves for named voices.
