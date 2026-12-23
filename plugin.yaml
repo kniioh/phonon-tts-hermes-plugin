@@ -91,3 +91,13 @@ config_schema:
     default: ""
     label: Daemon service directory
     description: "Directory holding the daemon venv, server copy and HF cache. Empty = the shared default (~/Library/Application Support/hermes-phonon-tts on macOS, ~/.local/share/hermes-phonon-tts on Linux)."
+  prune_caches:
+    type: bool
+    default: false
+    label: Prune stale caches on install/restart
+    description: "Opt in to a deterministic prune on `hermes phonon install` / `restart` (before the daemon starts): blend-*.safetensors older than prune_caches_max_age_days and HF hub snapshots not accessed within that age. Never touches the venv or a healthy daemon's loaded weights. Reports paths + bytes freed. Default off."
+  prune_caches_max_age_days:
+    type: int
+    default: 30
+    label: Cache prune max age (days)
+    description: "Only used when prune_caches is true. Entries older / not accessed within this many days are removed."
