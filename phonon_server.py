@@ -120,9 +120,10 @@ def _resolve(voice, voice_catalog, cwd=None):
 
 class Worker:
     def __init__(self, max_engines=None, idle_evict_seconds=None):
-        # Lazy idle eviction: after idle_evict_seconds with no synth hit,
-        # the next synth evicts ALL resident engines (close() best-effort)
-        # and loads fresh. No background thread. PHONON_IDLE_EVICT_SECONDS
+        # Idle eviction: after idle_evict_seconds with no synth hit,
+        # evict ALL resident engines (close() best-effort) and load
+        # fresh. A background sweeper (serve) evicts on a timer; the
+        # PHONON_IDLE_EVICT_SECONDS
         # (daemon env) or a per-request payload value sets it; default 900.
         # 0 disables eviction (engines stay warm at ~250 MB each). Bad or
         # negative values fall back to 900.
@@ -210,7 +211,7 @@ class Worker:
         return engine
 
     def _evict_idle(self, current_key, now=None):
-        """Lazy evict-all: if the most recent synth hit is older than
+        """Evict-all: if the most recent synth hit is older than
         idle_evict_seconds, drop every resident engine. Called before
         rendering, under the current engine's lock (so current_key is
         closed under its held lock); other engines are closed only if
@@ -306,7 +307,8 @@ class Worker:
                             self.idle_evict_seconds = v
                     except (TypeError, ValueError):
                         pass  # keep current window on a bad payload value
-                self._evict_idle(key)  # lazy evict-all before rendering
+                # Idle eviction is handled by the background sweeper only
+                # (see start_idle_sweeper); no render-path check here.
                 # Daemon-wide thread policy only: ptts/xn builds the native
                 # pool once at first model load, so per-request threads
                 # only change the reported preference, not the pool.
@@ -331,15 +333,14 @@ class Worker:
                 import numpy as np
                 pcm = np.clip(tts.synth(payload["text"], **kwargs), -1.0, 1.0)
                 pcm = (pcm * 32767).astype("<i2")
-                data = pcm.tobytes()
                 if payload.get("response_format") == "pcm":
-                    return "pcm", data
+                    return "pcm", pcm.tobytes()
                 buf = io.BytesIO()
                 with wave.open(buf, "wb") as wf:
                     wf.setnchannels(1)
                     wf.setsampwidth(2)
                     wf.setframerate(SAMPLE_RATE)
-                    wf.writeframes(data)
+                    wf.writeframes(pcm.tobytes())
                 return "wav", buf.getvalue()
         raise PhononError(f"unknown op {op}")
 
@@ -406,15 +407,58 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
 
 
+def _trim_memory():
+    """Return freed heap arenas to the OS after eviction. glibc-only
+    (malloc_trim); macOS keeps RSS at high-water — expected, no-op."""
+    if sys.platform != "linux":
+        return
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+def start_idle_sweeper(worker, stop=None):
+    """Background daemon thread: wakes every min(60, idle_evict_seconds),
+    calls worker._evict_idle(None) (evict-all, per-engine locks, never
+    mid-render), then trims freed arenas. 0 disables (re-checked each
+    wake, so a payload/env change takes effect). Returns the stop Event;
+    set it to end the thread. Only sweeps while engines are resident."""
+    if stop is None:
+        stop = threading.Event()
+    def _loop():
+        while not stop.is_set():
+            interval = worker.idle_evict_seconds
+            if not isinstance(interval, int) or interval <= 0:
+                stop.wait(60)  # disabled: re-check periodically
+                continue
+            if not worker.engines:
+                stop.wait(60)  # nothing resident: don't wake just to find an empty dict
+                continue
+            if stop.wait(min(60, interval)):
+                break
+            try:
+                if worker._evict_idle(None):
+                    _trim_memory()
+            except Exception:
+                log.exception("idle sweeper eviction failed")
+    t = threading.Thread(target=_loop, name="phonon-idle-sweeper", daemon=True)
+    t.start()
+    return stop
+
 def serve(host: str, port: int) -> None:
     class Server(ThreadingHTTPServer):
         request_queue_size = 32  # bursts of simultaneous profile renders reset clients at the default 5
         daemon_threads = True    # handler threads must not block shutdown
 
     Handler.worker = Worker()
+    stop = start_idle_sweeper(Handler.worker)
     server = Server((host, port), Handler)
     log.info("phonon daemon listening on http://%s:%d", host, port)
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        stop.set()
 
 
 def main(argv) -> int:

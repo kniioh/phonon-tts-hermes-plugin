@@ -954,10 +954,10 @@ def _idle_worker(monkeypatch, built, seconds):
 def test_idle_eviction_fires_after_window_and_reloads(monkeypatch):
     built = []
     w = _idle_worker(monkeypatch, built, 10)
+    assert w._evict_idle(None)  # sweeper call: evict-all, not just LRU
+    assert ("close", "a") in built and ("close", "b") in built
     kind, _ = _synth(w, "a")
-    assert kind == "wav"
-    assert ("close", "a") in built and ("close", "b") in built  # evict-all, not just LRU
-    assert len(w.engines) == 1 and built.count("a") == 2 and built.count("b") == 1  # fresh load of a only
+    assert kind == "wav" and len(w.engines) == 1 and built.count("a") == 2 and built.count("b") == 1  # fresh load of a only
 
 def test_idle_eviction_zero_disables(monkeypatch):
     built = []
@@ -968,6 +968,7 @@ def test_idle_eviction_zero_disables(monkeypatch):
 def test_idle_eviction_includes_mru_engine(monkeypatch):
     built = []
     w = _idle_worker(monkeypatch, built, 10)  # b is MRU (synth'd last)
+    assert w._evict_idle(None)
     _synth(w, "b")
     assert ("close", "b") in built and built.count("b") == 2  # MRU evicted too, then rebuilt
 
@@ -991,5 +992,50 @@ def test_idle_evict_seconds_env_default_and_bad(monkeypatch):
 def test_idle_evict_seconds_payload_forwarding(monkeypatch):
     built = []
     w = _idle_worker(monkeypatch, built, 900)
-    _synth(w, "a", idle_evict_seconds=10)  # payload tightens window; engines already aged 901s
-    assert w.idle_evict_seconds == 10 and ("close", "b") in built
+    _synth(w, "a", idle_evict_seconds=10)  # payload tightens window (sweeper reads it next wake)
+    assert w.idle_evict_seconds == 10
+
+# ---- background idle sweeper ---------------------------------------------------------------------
+def test_sweeper_evicts_after_window_with_no_render(monkeypatch):
+    import time as _t, phonon_server
+    built = []
+    w = _idle_worker(monkeypatch, built, 1)
+    stop = phonon_server.start_idle_sweeper(w)
+    try:
+        assert _t.monotonic() + 2.5 > _t.monotonic()
+        deadline = _t.monotonic() + 3
+        while w.engines and _t.monotonic() < deadline:
+            _t.sleep(0.05)
+        assert not w.engines and ("close", "a") in built and ("close", "b") in built
+    finally:
+        stop.set()
+
+def test_sweeper_zero_disables(monkeypatch):
+    import time as _t, phonon_server
+    built = []
+    w = _idle_worker(monkeypatch, built, 0)
+    stop = phonon_server.start_idle_sweeper(w)
+    try:
+        _t.sleep(0.4)
+        assert len(w.engines) == 2 and ("close", "a") not in built
+    finally:
+        stop.set()
+
+def test_sweeper_skips_engine_mid_render(monkeypatch):
+    import time as _t, phonon_server
+    built = []
+    w = _idle_worker(monkeypatch, built, 1)
+    lock_b = w._lock_for(w._key({"model": "b"})); lock_b.acquire()
+    stop = phonon_server.start_idle_sweeper(w)
+    try:
+        _t.sleep(1.4)  # > one wake: a evicted, b (lock held) untouched
+        assert ("close", "a") in built and ("close", "b") not in built
+        assert w._key({"model": "b"}) in w.engines
+        lock_b.release()
+        deadline = _t.monotonic() + 3
+        while w._key({"model": "b"}) in w.engines and _t.monotonic() < deadline:
+            _t.sleep(0.05)
+        assert ("close", "b") in built and not w.engines
+    finally:
+        if lock_b.locked(): lock_b.release()
+        stop.set()
