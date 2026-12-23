@@ -94,11 +94,8 @@ class Worker:
             voice, is_blend, forward = _resolve(payload["voice"], payload.get("voice_catalog") or None)
             return {"voice": voice, "is_blend": is_blend, "forward": forward}
         if op == "synth":
-            if payload.get("is_blend"):
-                # Raw weighted expression: materialize here, direct paths skip catalog.
-                voice, is_blend, forward = _resolve(payload["voice"], payload.get("voice_catalog") or None)
-            else:
-                voice, is_blend, forward = _resolve(payload["voice"], payload.get("voice_catalog") or None)
+            # Raw weighted expression: materialize here, direct paths skip catalog.
+            voice, is_blend, forward = _resolve(payload["voice"], payload.get("voice_catalog") or None)
             ctor = dict(payload["ctor"]); kwargs = dict(payload["kwargs"])
             if forward and "voice_catalog" not in ctor: ctor["voice_catalog"] = forward
             if payload.get("threads"): ptts.set_num_threads(payload["threads"])

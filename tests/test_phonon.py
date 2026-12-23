@@ -692,3 +692,96 @@ def test_release_kills_worker():
     fake = FakeProc(); prov._worker = fake
     prov.release()
     assert fake.killed and prov._worker is None
+
+
+# ---- F1: complete-frame deadline (real OS pipes) ----
+def _pipe_provider(monkeypatch, tmp_path, write_fn, timeout=0.3):
+    import io, os, subprocess
+    prov = make_provider()
+    prov.REPLY_TIMEOUT = timeout
+    monkeypatch.setattr(pp, "venv_python", lambda: tmp_path / "python")
+    (tmp_path / "python").write_text("#!/bin/sh\n"); (tmp_path / "python").chmod(0o755)
+    class PipeProc:
+        def __init__(self):
+            self.r, self.w = os.pipe()
+            self.stdout = os.fdopen(os.dup(self.r), "rb")
+            self.stdin = io.StringIO(); self.stderr = io.StringIO()
+            self.terminated = False
+        def poll(self): return None if not self.terminated else 0
+        def terminate(self):
+            self.terminated = True
+            try: os.close(self.w)
+            except OSError: pass
+        def wait(self, timeout=None): return 0
+        def finish(self, data): os.write(self.w, data); os.close(self.w)
+    procs = []
+    def popen(*a, **k):
+        proc = PipeProc(); procs.append(proc)
+        # second attempt gets a healthy worker
+        if len(procs) == 2:
+            proc.finish(b'{"ok": true, "result": {"path": "x"}}\n')
+        return proc
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    def spawn():
+        proc = popen(); prov._worker = proc; return proc
+    return prov, procs, spawn
+
+def test_f1_partial_frame_stall_times_out_and_retries(monkeypatch, tmp_path):
+    import os
+    # F1: partial frame (no newline) then stall -> deadline fires, retire, one retry
+    prov, procs, spawn = _pipe_provider(monkeypatch, tmp_path, None)
+    os.write(spawn().w, b'{"ok": true, "res')  # partial, never completed
+    assert prov._run_sidecar("synth", {}) == {"path": "x"}
+    assert procs[0].terminated and not procs[1].terminated and prov._worker is procs[1]
+
+def test_f1_fragmented_frame_completes(monkeypatch, tmp_path):
+    import os, threading, time
+    prov, procs, spawn = _pipe_provider(monkeypatch, tmp_path, None)
+    first = spawn()
+    def feed():
+        time.sleep(0.05); os.write(first.w, b'{"ok": true, "result":')
+        time.sleep(0.05); procs[0].finish(b' {"path": "x"}}\n')
+    threading.Thread(target=feed, daemon=True).start()
+    assert prov._run_sidecar("synth", {}) == {"path": "x"}
+
+def test_f1_eof_without_newline_accepted(monkeypatch, tmp_path):
+    prov, procs, spawn = _pipe_provider(monkeypatch, tmp_path, None)
+    spawn().finish(b'{"ok": true, "result": {"path": "x"}}')  # EOF, no newline
+    assert prov._run_sidecar("synth", {}) == {"path": "x"}
+
+# ---- F2: lease-scoped caches ----
+def test_f2_release_clears_caches_without_worker():
+    prov = make_provider()
+    prov._resolve_cache[("v", None)] = ("v", False, None)
+    prov._voice_cache, prov._voice_cache_key = [{"id": "a"}], ""
+    prov.release()
+    assert prov._resolve_cache == {} and prov._voice_cache is None and prov._voice_cache_key is None
+
+def test_f2_release_clears_caches_and_reresolves(monkeypatch):
+    prov = make_provider()
+    calls = []
+    monkeypatch.setattr(prov, "_run_sidecar", lambda op, payload: calls.append(payload) or {"voice": "v", "is_blend": False, "forward": None})
+    assert prov._sidecar_resolve("v") == ("v", False, None)
+    assert prov._sidecar_resolve("v") == ("v", False, None) and len(calls) == 1  # cached within lease
+    prov.release()
+    prov._sidecar_resolve("v"); assert len(calls) == 2  # re-resolved after release
+
+def test_f2_inflight_publication_dropped_after_release(monkeypatch):
+    prov = make_provider()
+    def run(op, payload):
+        prov.release()  # release lands while resolve is in flight
+        return {"voice": "v", "is_blend": False, "forward": None}
+    monkeypatch.setattr(prov, "_run_sidecar", run)
+    assert prov._sidecar_resolve("v") == ("v", False, None)
+    assert prov._resolve_cache == {}
+
+def test_f2_list_voices_failure_not_cached(monkeypatch):
+    prov = make_provider()
+    n = {"c": 0}
+    def run(op, payload):
+        n["c"] += 1
+        if n["c"] == 1: raise pp.PhononError("boom")
+        return {"entries": [{"id": "a"}]}
+    monkeypatch.setattr(prov, "_run_sidecar", run)
+    assert prov.list_voices() == [] and prov._voice_cache is None
+    assert prov.list_voices() == [{"id": "a"}] and n["c"] == 2
