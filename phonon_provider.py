@@ -270,17 +270,33 @@ class PhononTTSProvider(TTSProvider):
             if v.endswith(".safetensors") and Path(v).is_file():
                 return v, False, None
             if v == DEFAULT_VOICE:
-                return v, False, None
+                # Explicit catalog: preflight-pin it via sidecar resolve so a
+                # mutable catalog is validated/pinned before synth; implicit
+                # default (no catalog) needs none.
+                return self._sidecar_resolve(raw) if self._voice_catalog() else (v, False, None)
             return self._sidecar_resolve(raw)
         if _voice_pathish(raw):
             return raw, False, None
         if raw == DEFAULT_VOICE:
-            return raw, False, None
+            return self._sidecar_resolve(raw) if self._voice_catalog() else (raw, False, None)
         return self._sidecar_resolve(raw)
 
     def _sidecar_resolve(self, raw: str):
         result = self._run_sidecar("resolve", {"voice": raw, "voice_catalog": self._voice_catalog()})
         return result["voice"], bool(result["is_blend"]), result.get("forward")
+
+    def _retire_worker(self) -> None:
+        """Kill + reap the current worker (unusable: broken framing/EOF)."""
+        worker, self._worker = self._worker, None
+        if worker is None or worker.poll() is not None:
+            return
+        try:
+            worker.terminate(); worker.wait(timeout=5)
+        except Exception:
+            try: worker.kill()
+            except Exception: pass
+            try: worker.wait(timeout=5)
+            except Exception: pass
 
     def _run_sidecar(self, op: str, payload: dict) -> dict:
         """One request to the long-lived worker.
@@ -325,11 +341,11 @@ class PhononTTSProvider(TTSProvider):
                 except PhononError:
                     if app_error or attempt:
                         raise
-                    self._worker = None
+                    self._retire_worker()
                 except (BrokenPipeError, ValueError, OSError):
                     if attempt:
                         raise PhononError(f"sidecar {op} failed")
-                    self._worker = None
+                    self._retire_worker()
             raise PhononError(f"sidecar {op} failed")
 
     def _cfg_coef(self, voice: str, *, precomputed: bool = False) -> Optional[float]:
@@ -456,10 +472,9 @@ class PhononTTSProvider(TTSProvider):
         # Pin once: resolve voice + catalog (mutable @main -> sha) before synth,
         # so an app-error retry/replay reuses the same identity.
         catalog_value = self._voice_catalog()
-        try:
-            resolved_voice, _is_blend, forward = self._resolve_voice(raw_voice)
-        except PhononError:
-            resolved_voice, forward = raw_voice, None
+        # Fail closed: a PhononError from _resolve_voice propagates; never
+        # swallow it and synth with the raw (mutable) voice/catalog.
+        resolved_voice, _is_blend, forward = self._resolve_voice(raw_voice)
         if forward:
             catalog_value = forward
         if not is_blend and resolved_voice != raw_voice:

@@ -592,6 +592,53 @@ def test_malformed_explicit_local_catalog_fails(tmp_path):
     with pytest.raises(BlendError, match="malformed"):
         resolve_catalog(str(f))
 
+def test_non_object_catalog_fails(tmp_path):
+    from blend import resolve_catalog, BlendError
+    for content in ("null\n", '"x"\n', "42\n", "[null]\n", "[]\n"):
+        f = tmp_path / "c.jsonl"; f.write_text(content)
+        with pytest.raises(BlendError, match="malformed"):
+            resolve_catalog(str(f))
+    f = tmp_path / "ok.jsonl"; f.write_text('{"name": "X", "filename": "x.safetensors"}\n')
+    assert resolve_catalog(str(f)).roots == [f]
+
+def test_resolve_error_fail_closed_no_synth(monkeypatch, tmp_path):
+    calls = []
+    def run(self, op, payload):
+        calls.append(op)
+        if op == "resolve": raise pp.PhononError("resolve-boom")
+        raise AssertionError("synth must not run")
+    monkeypatch.setattr(pp.PhononTTSProvider, "_run_sidecar", run)
+    monkeypatch.setattr(pp.PhononTTSProvider, "is_available", lambda self: True)
+    with pytest.raises(pp.PhononError, match="resolve-boom"):
+        make_provider(voice_catalog="hf://owner/repo@main").synthesize("Hi", str(tmp_path / "o.wav"), voice="CustomOnly")
+    assert calls == ["resolve"]
+
+def test_default_with_catalog_preflights_resolve(monkeypatch, tmp_path):
+    calls = fake_sidecar(monkeypatch)
+    make_provider(voice_catalog="hf://owner/repo@main").synthesize("Hi", str(tmp_path / "o.wav"), voice="default")
+    assert any(c[0] == "resolve" for c in calls)
+
+def test_malformed_protocol_line_retires_old_worker(monkeypatch, tmp_path):
+    import io, subprocess
+    prov = make_provider()
+    monkeypatch.setattr(pp, "venv_python", lambda: tmp_path / "python")
+    (tmp_path / "python").write_text("#!/bin/sh\n"); (tmp_path / "python").chmod(0o755)
+    pids = []
+    class FakeProc:
+        def __init__(self, n):
+            self.n = n; self.terminated = False
+            self.stdin = io.StringIO(); self.stdout = io.StringIO("junk\n" if n == 0 else '{"ok": true, "result": {"path": "x"}}\n')
+            self.stderr = io.StringIO()
+        def poll(self): return None if not self.terminated else 0
+        def terminate(self): self.terminated = True
+        def wait(self, timeout=None): return 0
+    procs = []
+    def popen(*a, **k):
+        p = FakeProc(len(procs)); procs.append(p); return p
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    assert prov._run_sidecar("synth", {}) == {"path": "x"}
+    assert procs[0].terminated and not procs[1].terminated and prov._worker is procs[1]
+
 def test_release_kills_worker():
     prov = make_provider()
     class FakeProc:

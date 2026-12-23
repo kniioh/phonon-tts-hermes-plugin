@@ -94,7 +94,10 @@ def _entries(jsonl: Path, *, strict: bool = False) -> list[tuple[dict, Path]]:
 
 
 def _validate_jsonl(jsonl: Path) -> None:
-    """Raise BlendError unless every JSON value in ``jsonl`` parses and >=1 exists."""
+    """Raise BlendError unless every JSON value is a catalog record object
+    (or a list of such objects) and >=1 record exists. Parseable non-objects
+    (``null``, strings, numbers, lists of non-objects) are malformed: the SDK
+    rejects them, so they must fail before any engine work."""
     text = jsonl.read_text()
     dec, i, count = json.JSONDecoder(), 0, 0
     while i < len(text):
@@ -103,10 +106,16 @@ def _validate_jsonl(jsonl: Path) -> None:
         if i >= len(text):
             break
         try:
-            _v, i = dec.raw_decode(text, i)
+            value, i = dec.raw_decode(text, i)
         except json.JSONDecodeError as exc:
             raise BlendError(f"malformed voice catalog {jsonl}: {exc}") from exc
-        count += 1
+        records = value if isinstance(value, list) else [value]
+        if not records or not all(isinstance(r, dict) for r in records):
+            raise BlendError(f"malformed voice catalog {jsonl}: non-object catalog entry {value!r}")
+        for record in records:
+            if "filename" in record and not isinstance(record["filename"], str):
+                raise BlendError(f"malformed voice catalog {jsonl}: non-string filename {record['filename']!r}")
+        count += len(records)
     if not count:
         raise BlendError(f"malformed voice catalog {jsonl}: no JSON entries")
 
@@ -248,6 +257,9 @@ def resolve_catalog(voice_catalog: str | None = None, *,
                     catalog_roots: Iterable[Path] | None = None) -> Catalog:
     """Resolve a catalog ONCE. HF: one sha for every lookup. Local: Hub-free."""
     if catalog_roots is not None:
+        for root in catalog_roots:
+            for f in _jsonl_files(Path(root)):
+                _validate_jsonl(f)
         return Catalog(roots=list(catalog_roots))
     raw = (voice_catalog or "").strip()
     if not raw:
