@@ -106,7 +106,7 @@ fails with an actionable message (verified):
 ```
 Phonon model gradium/phonon-40m-multilingual is gated on Hugging Face: accept its terms at
 https://huggingface.co/gradium/phonon-40m-multilingual with the signed-in account
-(`hf auth whoami`), run `hf auth login` (or set HF_TOKEN), then retry.
+(`hf auth whoami`), run `hf auth login`, then retry.
 ```
 
 ## Speed

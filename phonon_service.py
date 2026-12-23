@@ -130,15 +130,14 @@ def _server_args(cfg: ServiceConfig) -> list[str]:
 
 def _server_env(cfg: ServiceConfig) -> dict[str, str]:
     # No HF_HUB_OFFLINE: checkpoint weights download on first render.
-    # Forward HF_TOKEN (gated checkpoints) and HF_HOME overrides from the
-    # installing shell, else huggingface_hub in the daemon reads no
-    # credential store and gated models fail with an un-actionable error.
-    env = {"HF_HOME": str(cfg.hf_home), "PYTHONNOUSERSITE": "1",
-           "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
-    for key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
-        if os.environ.get(key):
-            env[key] = os.environ[key]
-    return env
+    # Credentials come from the user's own HF CLI store: huggingface_hub
+    # reads $HF_HOME/token (and refreshes OAuth tokens) natively, so the
+    # daemon uses the user's HF_HOME (or the default ~/.cache/huggingface)
+    # instead of a private copy. Never embed HF_TOKEN in the descriptor —
+    # it would persist a bearer credential unredacted in the plist/unit.
+    hf_home = os.environ.get("HF_HOME") or str(Path.home() / ".cache" / "huggingface")
+    return {"HF_HOME": hf_home, "PYTHONNOUSERSITE": "1",
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
 
 
 def render_plist(cfg: ServiceConfig) -> str:

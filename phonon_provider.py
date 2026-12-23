@@ -495,7 +495,7 @@ class PhononTTSProvider(TTSProvider):
                 raise PhononError(
                     f"Phonon model {repo} is gated on Hugging Face: accept its terms at "
                     f"https://huggingface.co/{repo.split('@')[0]} with the signed-in account "
-                    f"(`hf auth whoami`), run `hf auth login` (or set HF_TOKEN), then retry.") from None
+                    f"(`hf auth whoami`), run `hf auth login`, then retry.") from None
             raise PhononError(f"ptts synth failed: {exc}") from None
         path.write_bytes(body)
         if path.stat().st_size <= 44:
