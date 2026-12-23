@@ -4,8 +4,6 @@ Hermes TTS plugin for [Phonon](https://huggingface.co/gradium) via the [`ptts`](
 Python API: fully local inference, 165 catalog voices across 15 languages, word rewrites that read
 numbers, times, dates and phone numbers aloud, per-profile model/voice/seed settings.
 
-`Kokoro-MLX stays the Hermes default`; this plugin is opt-in per profile.
-
 ## Install
 
 1. Install the Python API into the Hermes venv (no CLI binary needed):
@@ -61,7 +59,7 @@ also reads out phones, times and dates** (`"3:30 pm"`, `"0800 555 1234"`, `"5/11
 plugin's default is `all` because agent replies are full of them; `none` (or `lang: none`)
 hands raw text to the tokenizer. Comma-separated rule names pass through verbatim. This is not
 cosmetic: the same sentence renders byte-differently with `all` vs `default` vs `none`
-(verified on ptts 0.10.0 — see issue #130 evidence).
+(verified on ptts 0.10.0).
 
 ## Settings (`plugins.entries.phonon-tts.settings`)
 
