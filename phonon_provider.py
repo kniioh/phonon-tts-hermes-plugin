@@ -189,7 +189,8 @@ class PhononTTSProvider(TTSProvider):
         try:
             return subprocess.run(
                 [str(py), "-c", "import ptts, numpy, safetensors, huggingface_hub"],
-                capture_output=True, timeout=10, check=False).returncode == 0
+                capture_output=True, timeout=10, check=False,
+                env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"}).returncode == 0
         except Exception:
             return False
 
@@ -319,7 +320,8 @@ class PhononTTSProvider(TTSProvider):
                         self._worker = subprocess.Popen(
                             [str(py), str(sidecar_script()), "--worker"],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True)
+                            stderr=subprocess.PIPE, text=True,
+                            env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"})
                         def _drain() -> None:
                             try:
                                 for line in self._worker.stderr:  # type: ignore[union-attr]
