@@ -292,14 +292,15 @@ def _wait_absent_linux(cfg, run, attempts=10) -> bool:
 
 def _wait_absent_darwin(cfg, run, attempts=10) -> bool:
     """bootout is async: poll `print` until the job is positively absent.
-    launchctl returns rc 0 even when the job is missing ("Bad request /
-    Could not find service"), so absence must be read from the output —
-    a permission or other error never counts as absence."""
+    Absence is the exact diagnostic on stderr — rc 113 with
+    `Could not find service "<label>" in domain` naming *this* label.
+    A substring match anywhere (e.g. inside a loaded job's path) or any
+    other error fails closed."""
     target = f"{_domain()}/{cfg.label}"
+    expected = f'Could not find service "{cfg.label}" in domain'
     for _ in range(attempts):
         r = run(["launchctl", "print", target], check=False, capture_output=True)
-        text = (r.stdout + r.stderr).decode(errors="replace")
-        if "Could not find service" in text:
+        if r.returncode == 113 and expected in r.stderr.decode(errors="replace"):
             return True
         _sleep(0.3)
     return False

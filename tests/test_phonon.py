@@ -783,8 +783,8 @@ def test_uninstall_absent_via_print_text_succeeds(monkeypatch, tmp_path):
     cfg = svc.ServiceConfig(port=8771, service_dir=tmp_path / "svc", descriptor_dir=tmp_path / "desc")
     cfg.plist_path.parent.mkdir(parents=True, exist_ok=True)
     cfg.plist_path.write_text("x")
-    def run(cmd, **kw):  # launchctl rc is 0 even for a missing job; text says so
-        return CP(cmd, 0, stdout=b'Bad request.\nCould not find service "x" in domain', stderr=b"")
+    def run(cmd, **kw):  # absent: rc 113 + exact label diagnostic on stderr
+        return CP(cmd, 113, stdout=b"", stderr=f'Bad request.\nCould not find service "{cfg.label}" in domain'.encode())
     svc.uninstall(cfg, purge=False, run=run)
     assert not cfg.plist_path.exists()
 
@@ -795,6 +795,18 @@ def test_uninstall_print_permission_error_keeps_descriptor(monkeypatch, tmp_path
     cfg.plist_path.write_text("x")
     def run(cmd, **kw):  # print errors for a reason other than absence
         return CP(cmd, 1, stdout=b"", stderr=b"Permission denied")
+    with pytest.raises(RuntimeError):
+        svc.uninstall(cfg, purge=False, run=run)
+    assert cfg.plist_path.exists()
+
+
+def test_uninstall_loaded_job_with_absence_text_in_path_keeps_descriptor(monkeypatch, tmp_path):
+    svc, CP = _darwin_cfg(monkeypatch, tmp_path)
+    cfg = svc.ServiceConfig(port=8771, service_dir=tmp_path / "svc", descriptor_dir=tmp_path / "desc")
+    cfg.plist_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg.plist_path.write_text("x")
+    def run(cmd, **kw):  # loaded job; "Could not find service" only appears in its path
+        return CP(cmd, 0, stdout=b'active count = 1\npath = /tmp/Could not find service x', stderr=b"")
     with pytest.raises(RuntimeError):
         svc.uninstall(cfg, purge=False, run=run)
     assert cfg.plist_path.exists()
