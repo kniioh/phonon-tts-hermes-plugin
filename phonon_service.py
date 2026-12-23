@@ -280,22 +280,28 @@ def restart(cfg: ServiceConfig, run: Runner = subprocess.run) -> None:
 
 
 def uninstall(cfg: ServiceConfig, purge: bool = False, run: Runner = subprocess.run) -> None:
-    stopped = False
+    # A failed stop must not report success or delete the descriptor/data
+    # while the job may still be active. Verify the postcondition: a
+    # non-zero stop is only acceptable if the job is already absent.
     if _linux():
         stopped = run(["systemctl", "--user", "disable", "--now", cfg.unit_name], check=False, capture_output=True).returncode == 0
+        if not stopped:
+            active = run(["systemctl", "--user", "is-active", cfg.unit_name], check=False, capture_output=True)
+            stopped = active.stdout.decode(errors="replace").strip() != "active"
+        if not stopped:
+            raise RuntimeError(f"daemon stop failed for {cfg.unit_name}; leaving service files in place")
         cfg.unit_path.unlink(missing_ok=True)
         run(["systemctl", "--user", "daemon-reload"], check=False, capture_output=True)
     else:
-        stopped = run(["launchctl", "bootout", f"{_domain()}/{cfg.label}"], check=False, capture_output=True).returncode == 0
+        target = f"{_domain()}/{cfg.label}"
+        stopped = run(["launchctl", "bootout", target], check=False, capture_output=True).returncode == 0
+        if not stopped:
+            stopped = run(["launchctl", "print", target], check=False, capture_output=True).returncode != 0
+        if not stopped:
+            raise RuntimeError(f"daemon stop failed for {cfg.label}; leaving service files in place")
         if cfg.plist_path.exists():
             cfg.plist_path.unlink()
     if purge:
-        if not stopped:
-            raise RuntimeError(
-                f"daemon stop failed for {cfg.label}; refusing to purge {cfg.service_dir} "
-                "(a live daemon may still be writing there)")
-        # Only purge the service dir this plugin owns — never a path that
-        # escaped the expected layout (e.g. a user-set service_dir typo).
         if cfg.service_dir.resolve() != DEFAULT_SERVICE_DIR.resolve():
             raise RuntimeError(f"refusing to purge unexpected service_dir {cfg.service_dir}")
         if cfg.service_dir.exists():

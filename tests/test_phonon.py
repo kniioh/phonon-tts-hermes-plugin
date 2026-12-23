@@ -122,12 +122,12 @@ def fake_daemon(monkeypatch, tmp_path=None):
         if payload.get("response_format") == "pcm":
             return (np.full(2400, 0.1, dtype=np.float32) * 32767).astype("<i2").tobytes()
         return wav_bytes()
-    def resolve(self, raw):
-        calls.append(("resolve", {"voice": raw, "voice_catalog": self._voice_catalog()}))
+    def resolve(self, raw, catalog=None):
+        calls.append(("resolve", {"voice": raw, "voice_catalog": catalog}))
         entries = pp.parse_voice_string(raw) if ("+" in raw or ":" in raw) else None
         if entries and len(entries) > 1:
-            return raw, True, self._voice_catalog()
-        return raw, False, self._voice_catalog()
+            return raw, True, catalog
+        return raw, False, catalog
     def voices(self, key):
         calls.append(("voices", {"voice_catalog": key}))
         return [{"id": "Zoey", "display": "Zoey", "language": "en", "voice_id": "Nbpk", "description": "x"}]
@@ -504,7 +504,7 @@ def test_local_catalog_forwarded_to_ctor(monkeypatch, tmp_path):
 
 def test_failed_pin_is_fatal_for_synthesis(monkeypatch, tmp_path):
     calls = fake_daemon(monkeypatch)
-    monkeypatch.setattr(pp.PhononTTSProvider, "_daemon_resolve", lambda self, raw: (_ for _ in ()).throw(pp.PhononError("owner/repo")))
+    monkeypatch.setattr(pp.PhononTTSProvider, "_daemon_resolve", lambda self, raw, catalog=None: (_ for _ in ()).throw(pp.PhononError("owner/repo")))
     prov = make_provider(voice_catalog="hf://owner/repo@main")
     with pytest.raises(pp.PhononError, match="owner/repo"):
         prov.synthesize("Hi", str(tmp_path / "o.wav"), voice="default")
@@ -512,14 +512,14 @@ def test_failed_pin_is_fatal_for_synthesis(monkeypatch, tmp_path):
 def test_local_single_voice_rejected_end_to_end(monkeypatch, tmp_path):
     fake_daemon(monkeypatch)
     prov = make_provider(voice_catalog=str(tmp_path / "cat"), checkpoint="31m-en")
-    monkeypatch.setattr(pp.PhononTTSProvider, "_daemon_resolve", lambda self, raw: (_ for _ in ()).throw(pp.PhononError("Link")))
+    monkeypatch.setattr(pp.PhononTTSProvider, "_daemon_resolve", lambda self, raw, catalog=None: (_ for _ in ()).throw(pp.PhononError("Link")))
     with pytest.raises(Exception, match="Link"):
         prov.synthesize("Hi", str(tmp_path / "o.wav"), voice="Link")
 
 def test_local_single_voice_symlink_and_missing_child_rejected_end_to_end(monkeypatch, tmp_path):
     fake_daemon(monkeypatch)
     prov = make_provider(voice_catalog=str(tmp_path / "cat"), checkpoint="31m-en")
-    monkeypatch.setattr(pp.PhononTTSProvider, "_daemon_resolve", lambda self, raw: (_ for _ in ()).throw(pp.PhononError("Link")))
+    monkeypatch.setattr(pp.PhononTTSProvider, "_daemon_resolve", lambda self, raw, catalog=None: (_ for _ in ()).throw(pp.PhononError("Link")))
     with pytest.raises(Exception, match="Link"):
         prov.synthesize("Hi", str(tmp_path / "o.wav"), voice="Link")
 
@@ -528,7 +528,7 @@ def test_explicit_nonexistent_local_jsonl_is_fatal(monkeypatch, tmp_path):
     fake_daemon(monkeypatch)
     prov = make_provider(voice_catalog=str(tmp_path / "nope.jsonl"), checkpoint="31m-en")
     # resolve is provider-level; daemon raises on a missing local catalog
-    monkeypatch.setattr(pp.PhononTTSProvider, "_daemon_resolve", lambda self, raw: (_ for _ in ()).throw(pp.PhononError("no .jsonl")))
+    monkeypatch.setattr(pp.PhononTTSProvider, "_daemon_resolve", lambda self, raw, catalog=None: (_ for _ in ()).throw(pp.PhononError("no .jsonl")))
     with pytest.raises(Exception, match="no .jsonl"):
         prov.synthesize("Hi", str(tmp_path / "o.wav"), voice="X")
 
@@ -605,7 +605,7 @@ def test_non_object_catalog_fails(tmp_path):
 
 def test_resolve_error_fail_closed_no_synth(monkeypatch, tmp_path):
     calls = []
-    def run(self, raw):
+    def run(self, raw, catalog=None):
         calls.append("resolve")
         raise pp.PhononError("resolve-boom")
     monkeypatch.setattr(pp.PhononTTSProvider, "_daemon_resolve", run)
@@ -630,7 +630,7 @@ def test_f2_release_clears_caches():
 def test_f2_release_clears_caches_and_reresolves(monkeypatch):
     prov = make_provider()
     calls = []
-    monkeypatch.setattr(prov, "_daemon_resolve", lambda raw: calls.append(raw) or ("v", False, None))
+    monkeypatch.setattr(prov, "_daemon_resolve", lambda raw, catalog=None: calls.append((raw, catalog)) or ("v", False, None))
     assert prov._daemon_resolve_cached("v") == ("v", False, None)
     assert prov._daemon_resolve_cached("v") == ("v", False, None) and len(calls) == 1  # cached within lease
     prov.release()
@@ -638,7 +638,7 @@ def test_f2_release_clears_caches_and_reresolves(monkeypatch):
 
 def test_f2_inflight_publication_dropped_after_release(monkeypatch):
     prov = make_provider()
-    def run(raw):
+    def run(raw, catalog=None):
         prov.release()  # release lands while resolve is in flight
         return ("v", False, None)
     monkeypatch.setattr(prov, "_daemon_resolve", run)
@@ -662,7 +662,7 @@ def test_f2_forced_interleaving_resolve_release(monkeypatch):
     import threading
     prov = make_provider()
     entered, go = threading.Event(), threading.Event()
-    def run(raw):
+    def run(raw, catalog=None):
         entered.set(); go.wait(5)
         return ("v", False, None)
     monkeypatch.setattr(prov, "_daemon_resolve", run)
@@ -737,3 +737,49 @@ def test_stream_one_request_per_sentence(monkeypatch):
     assert [c[1]["text"] for c in synth] == ["One.", "Two!", "Three?"]
     assert all(c[1]["response_format"] == "pcm" for c in synth)
     assert len(chunks) == 3 and all(isinstance(c, bytes) for c in chunks)
+
+def test_resolve_cache_uses_same_catalog_snapshot(monkeypatch):
+    """A->B->A must return A's resolve, not B's cached under A."""
+    settings = {"voice_catalog": "hf://owner/A@main"}
+    prov = pp.PhononTTSProvider(lambda k, d=None: settings.get(k, d))
+    seen = []
+    def fake(raw, catalog=None):
+        seen.append(catalog)
+        return (f"voice-from-{catalog}", False, None)
+    monkeypatch.setattr(prov, "_daemon_resolve", fake)
+    assert prov._daemon_resolve_cached("Zoey")[0] == "voice-from-hf://owner/A@main"
+    settings["voice_catalog"] = "hf://owner/B@main"
+    assert prov._daemon_resolve_cached("Zoey")[0] == "voice-from-hf://owner/B@main"
+    settings["voice_catalog"] = "hf://owner/A@main"
+    assert prov._daemon_resolve_cached("Zoey")[0] == "voice-from-hf://owner/A@main"
+    assert seen == ["hf://owner/A@main", "hf://owner/B@main"]  # third hit was cached
+
+def test_voice_catalog_relative_local_absolutized(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    prov = make_provider(voice_catalog="./voices")
+    assert prov._voice_catalog() == str(tmp_path / "voices")
+    assert make_provider(voice_catalog="hf://owner/repo@main")._voice_catalog() == "hf://owner/repo@main"
+
+def test_uninstall_failed_stop_keeps_descriptor(monkeypatch, tmp_path):
+    import subprocess as sp
+    from phonon_tts import phonon_service as svc
+    monkeypatch.setattr(svc, "_linux", lambda: False)
+    cfg = svc.ServiceConfig(port=8771, service_dir=tmp_path / "svc")
+    cfg.plist_path.write_text("x")
+    def run(cmd, **kw):
+        # bootout fails, print still shows job loaded
+        return sp.CompletedProcess(cmd, 1 if cmd[1] == "bootout" else 0, stdout=b"", stderr=b"")
+    with pytest.raises(RuntimeError):
+        svc.uninstall(cfg, purge=True, run=run)
+    assert cfg.plist_path.exists()  # descriptor survives failed stop
+
+def test_uninstall_already_absent_succeeds(monkeypatch, tmp_path):
+    import subprocess as sp
+    from phonon_tts import phonon_service as svc
+    monkeypatch.setattr(svc, "_linux", lambda: False)
+    cfg = svc.ServiceConfig(port=8771, service_dir=tmp_path / "svc")
+    cfg.plist_path.write_text("x")
+    def run(cmd, **kw):  # bootout fails, print confirms absent
+        return sp.CompletedProcess(cmd, 1, stdout=b"", stderr=b"")
+    svc.uninstall(cfg, purge=False, run=run)
+    assert not cfg.plist_path.exists()

@@ -221,8 +221,14 @@ class PhononTTSProvider(TTSProvider):
         except Exception:
             return False
 
-    def _daemon_resolve(self, raw: str) -> tuple:
-        result = self._request("POST", "/v1/resolve", {"voice": raw, "voice_catalog": self._voice_catalog(), "cwd": str(Path.cwd())})
+    _CATALOG_UNSET = object()
+
+    def _daemon_resolve(self, raw: str, catalog=_CATALOG_UNSET) -> tuple:
+        # Key and request must use the same catalog snapshot: a caller that
+        # re-reads the setting here could resolve under B while cached under A.
+        if catalog is self._CATALOG_UNSET:
+            catalog = self._voice_catalog()
+        result = self._request("POST", "/v1/resolve", {"voice": raw, "voice_catalog": catalog, "cwd": str(Path.cwd())})
         return result["voice"], bool(result["is_blend"]), result.get("forward")
 
     def _daemon_voices(self, key: str) -> list[dict[str, Any]]:
@@ -331,14 +337,14 @@ class PhononTTSProvider(TTSProvider):
         # resolution is cwd-independent, so cache only absolute forms.
         p = Path(raw)
         if not p.is_absolute() and (p.suffix.lower() in (".safetensors", ".wav", ".mp3", ".flac", ".ogg") or "/" in raw):
-            return self._daemon_resolve(raw)  # uncached: resolution depends on cwd
+            return self._daemon_resolve(raw, self._voice_catalog())  # uncached: resolution depends on cwd
         catalog = self._voice_catalog()
         key = (raw, catalog)
         with self._lock:
             if key in self._resolve_cache:
                 return self._resolve_cache[key]
             generation = self._cache_generation
-        resolved = self._daemon_resolve(raw)
+        resolved = self._daemon_resolve(raw, catalog)
         with self._lock:
             if generation == self._cache_generation:
                 self._resolve_cache[key] = resolved
@@ -378,7 +384,17 @@ class PhononTTSProvider(TTSProvider):
 
     def _voice_catalog(self) -> Optional[str]:
         raw = str(self._setting("voice_catalog", "") or "").strip()
-        return raw or None
+        if not raw:
+            return None
+        # Local catalogs are filesystem paths: absolutize client-side (caller
+        # cwd) before crossing to the daemon, whose cwd differs. HF refs
+        # (hf://...) are not paths and pass through unchanged.
+        if not raw.startswith("hf://"):
+            p = Path(raw).expanduser()
+            if not p.is_absolute():
+                p = Path.cwd() / p
+            return str(p)
+        return raw
 
     @property
     def voice_compatible(self) -> bool:
