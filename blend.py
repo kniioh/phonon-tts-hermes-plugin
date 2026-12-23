@@ -47,16 +47,9 @@ def _confined(parent: Path, filename: str, *, strict: bool = False) -> Path | No
     """
     if not filename or Path(filename).is_absolute():
         return None
-    if strict:
-        base = parent.resolve()
-        dest = (base / filename).resolve()
-        if os.path.commonpath([dest, base]) != str(base):
-            return None
-        return dest
-    dest = Path(os.path.normpath(parent.absolute() / filename))
-    if os.path.commonpath([dest, parent.absolute()]) != str(parent.absolute()):
-        return None
-    return dest
+    base = parent.resolve() if strict else parent.absolute()
+    dest = (base / filename).resolve() if strict else Path(os.path.normpath(base / filename))
+    return dest if os.path.commonpath([dest, base]) == str(base) else None
 
 
 def _jsonl_files(root: Path) -> list[Path]:
@@ -68,21 +61,27 @@ def _jsonl_files(root: Path) -> list[Path]:
     return []
 
 
-def _entries(jsonl: Path, *, strict: bool = False) -> list[tuple[dict, Path]]:
-    text = jsonl.read_text()
-    # Real catalog is a stream of pretty-printed JSON objects despite the
-    # .jsonl name; parse consecutive values with raw_decode.
-    dec, raw, i = json.JSONDecoder(), [], 0
+def _iter_json_values(text: str):
+    """Yield consecutive JSON values from a stream (pretty-printed objects
+    despite the .jsonl name), skipping whitespace/commas; raises
+    JSONDecodeError on the first malformed value."""
+    dec, i = json.JSONDecoder(), 0
     while i < len(text):
         while i < len(text) and text[i] in " \t\r\n,":
             i += 1
         if i >= len(text):
             break
-        try:
-            value, i = dec.raw_decode(text, i)
-        except json.JSONDecodeError:
-            break
-        raw.extend(value if isinstance(value, list) else [value])
+        value, i = dec.raw_decode(text, i)
+        yield value
+
+
+def _entries(jsonl: Path, *, strict: bool = False) -> list[tuple[dict, Path]]:
+    raw: list = []
+    try:
+        for value in _iter_json_values(jsonl.read_text()):
+            raw.extend(value if isinstance(value, list) else [value])
+    except json.JSONDecodeError:
+        pass  # trailing malformed value: keep what parsed (validation catches it separately)
     out = []
     for entry in raw:
         if not isinstance(entry, dict):
@@ -98,26 +97,25 @@ def _validate_jsonl(jsonl: Path) -> None:
     (or a list of such objects) and >=1 record exists. Parseable non-objects
     (``null``, strings, numbers, lists of non-objects) are malformed: the SDK
     rejects them, so they must fail before any engine work."""
-    text = jsonl.read_text()
-    dec, i, count = json.JSONDecoder(), 0, 0
-    while i < len(text):
-        while i < len(text) and text[i] in " \t\r\n,":
-            i += 1
-        if i >= len(text):
-            break
-        try:
-            value, i = dec.raw_decode(text, i)
-        except json.JSONDecodeError as exc:
-            raise BlendError(f"malformed voice catalog {jsonl}: {exc}") from exc
-        records = value if isinstance(value, list) else [value]
-        if not records or not all(isinstance(r, dict) for r in records):
-            raise BlendError(f"malformed voice catalog {jsonl}: non-object catalog entry {value!r}")
-        for record in records:
-            if "filename" in record and not isinstance(record["filename"], str):
-                raise BlendError(f"malformed voice catalog {jsonl}: non-string filename {record['filename']!r}")
-        count += len(records)
+    count = 0
+    try:
+        values = _iter_json_values(jsonl.read_text())
+        for value in values:
+            records = value if isinstance(value, list) else [value]
+            if not records or not all(isinstance(r, dict) for r in records):
+                raise BlendError(f"malformed voice catalog {jsonl}: non-object catalog entry {value!r}")
+            for record in records:
+                if "filename" in record and not isinstance(record["filename"], str):
+                    raise BlendError(f"malformed voice catalog {jsonl}: non-string filename {record['filename']!r}")
+            count += len(records)
+    except json.JSONDecodeError as exc:
+        raise BlendError(f"malformed voice catalog {jsonl}: {exc}") from exc
     if not count:
         raise BlendError(f"malformed voice catalog {jsonl}: no JSON entries")
+
+
+def _entry_keys(entry: dict) -> list[str]:
+    return [str(k) for k in (entry.get("name"), entry.get("voice_id")) if k]
 
 
 def _catalog_index(root: Path, *, strict: bool = False) -> dict[str, Path]:
@@ -126,9 +124,8 @@ def _catalog_index(root: Path, *, strict: bool = False) -> dict[str, Path]:
     for jsonl in _jsonl_files(root):
         for entry, dest in _entries(jsonl, strict=strict):
             if dest.is_file():
-                for key in (entry.get("name"), entry.get("voice_id")):
-                    if key:
-                        index[str(key)] = dest
+                for key in _entry_keys(entry):
+                    index[key] = dest
     return index
 
 
@@ -220,9 +217,7 @@ class Catalog:
         for root in self.roots:
             for jsonl in _jsonl_files(root):
                 for entry, _dest in _entries(jsonl, strict=self.is_local):
-                    for key in (entry.get("name"), entry.get("voice_id")):
-                        if key:
-                            names.add(str(key))
+                    names.update(_entry_keys(entry))
         return names
 
     @property
@@ -253,14 +248,17 @@ class Catalog:
                          f"not in any phonon-voices catalog (voices.jsonl)")
 
 
+def _validate_files(files) -> None:
+    for f in files:
+        _validate_jsonl(f)
+
+
 def resolve_catalog(voice_catalog: str | None = None, *,
                     catalog_roots: Iterable[Path] | None = None) -> Catalog:
     """Resolve a catalog ONCE. HF: one sha for every lookup. Local: Hub-free."""
     if catalog_roots is not None:
         roots = list(catalog_roots)  # materialize once: generators are single-use
-        for root in roots:
-            for f in _jsonl_files(Path(root)):
-                _validate_jsonl(f)
+        _validate_files(f for root in roots for f in _jsonl_files(Path(root)))
         return Catalog(roots=roots)
     raw = (voice_catalog or "").strip()
     if not raw:
@@ -276,35 +274,20 @@ def resolve_catalog(voice_catalog: str | None = None, *,
     files = _jsonl_files(path)
     if not files:
         raise BlendError(f"local voice catalog {raw!r} has no .jsonl file")
-    for f in files:
-        _validate_jsonl(f)
+    _validate_files(files)
     return Catalog(roots=[path])
-
-
-def _catalog_spec(voice_catalog: str | None):
-    """(roots, hf_repo, hf_sha) — HF metadata resolved exactly once here.
-
-    Local paths: ``(roots, None, None)`` and never touch the Hub. ``None`` /
-    empty: the ptts pinned default (already a hex sha, so resolution is
-    network-free). The returned sha is the single immutable identity used
-    for every component download in the request.
-    """
-    cat = resolve_catalog(voice_catalog)
-    return cat.roots, cat.repo, cat.sha
 
 
 def default_catalog_roots() -> list[Path]:
     """Default catalog root from ``ptts.DEFAULT_VOICE_CATALOG`` (pinned repo@rev)."""
-    roots, _, _ = _catalog_spec(None)
-    return roots
+    return resolve_catalog(None).roots
 
 
 def catalog_roots_for(voice_catalog: str | None) -> list[Path]:
     """Catalog roots for ``voice_catalog``; ``None``/empty = ptts pinned default."""
     if not (voice_catalog or "").strip():
         return default_catalog_roots()
-    roots, _, _ = _catalog_spec(voice_catalog)
-    return roots
+    return resolve_catalog(voice_catalog).roots
 
 
 def effective_voice_catalog(voice_catalog: str | None) -> str | None:

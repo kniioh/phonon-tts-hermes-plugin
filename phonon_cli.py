@@ -1,49 +1,89 @@
-"""``hermes phonon install|status`` — build the external sidecar venv."""
+"""``hermes phonon install|status|restart|uninstall`` — manage the Phonon daemon service."""
 from __future__ import annotations
-import os, shutil, subprocess
+
+import json
+import subprocess
 from pathlib import Path
+from typing import Any, Callable
 
-def venv_dir() -> Path:
-    home = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes").expanduser()
-    return home / "phonon-venv"
+from . import phonon_service as service
+from . import cache_prune as prune
 
-def _uv() -> str:
-    for c in (shutil.which("uv"), "/opt/homebrew/bin/uv", str(Path.home() / ".local/bin/uv")):
-        if c and Path(c).is_file(): return c
-    raise RuntimeError("uv is required: brew install uv (or see https://docs.astral.sh/uv)")
+Setting = Callable[[str, Any], Any]
+
+
+def prune_settings(setting: Setting) -> tuple[bool, int]:
+    raw_enabled = setting("prune_caches", False)
+    enabled = raw_enabled is True or str(raw_enabled).lower() == "true"
+    try:
+        max_age = int(setting("prune_caches_max_age_days", prune.DEFAULT_MAX_AGE_DAYS))
+    except (TypeError, ValueError):
+        max_age = prune.DEFAULT_MAX_AGE_DAYS
+    return enabled, max_age if max_age > 0 else prune.DEFAULT_MAX_AGE_DAYS
+
+
+def _report_prune(cfg, setting) -> None:
+    enabled, max_age = prune_settings(setting)
+    if not enabled:
+        return
+    report = prune.prune_caches(enabled=True, max_age_days=max_age,
+                                health_check=lambda: service.health(cfg))
+    for line in report.lines():
+        print(line)
+    if report.skipped:
+        print(f"prune: skipped — {report.skipped}")
+
+
+def service_config(setting: Setting) -> service.ServiceConfig:
+    raw_dir = setting("service_dir", "") or ""
+    return service.ServiceConfig(
+        port=service.parse_port(setting("port", None)),
+        service_dir=Path(raw_dir).expanduser() if raw_dir else service.DEFAULT_SERVICE_DIR,
+    )
+
 
 def setup_parser(subparser) -> None:
     subs = subparser.add_subparsers(dest="phonon_command")
-    subs.add_parser("install", help="Build ~/.hermes/phonon-venv with ptts==0.10.0 (idempotent)")
-    subs.add_parser("status", help="Show sidecar venv Python and ptts version")
+    subs.add_parser("install", help="Build the daemon environment and start the service (idempotent)")
+    subs.add_parser("status", help="Show the launchd agent or systemd unit and daemon health")
+    subs.add_parser("restart", help="Restart the daemon")
+    rm = subs.add_parser("uninstall", help="Stop the daemon and remove its launchd agent or systemd unit")
+    rm.add_argument("--purge", action="store_true", help="Also delete the environment and downloaded weights")
 
-def install(venv: Path | None = None, run=subprocess.run) -> Path:
-    venv = venv or venv_dir()
-    py = venv / "bin" / "python"
-    if not py.is_file():
-        run([_uv(), "venv", str(venv), "--python", "3.12"], check=True)
-    run([_uv(), "pip", "install", "--python", str(py), "-r",
-         str(Path(__file__).resolve().parent / "requirements.txt")], check=True)
-    return venv
 
-def make_handler():
+def make_handler(setting: Setting | None = None):
+    if setting is None:
+        setting = lambda key, default=None: default  # noqa: E731
+
     def handler(args) -> int:
+        cfg = service_config(setting)
+        cmd = getattr(args, "phonon_command", None)
         try:
-            if getattr(args, "phonon_command", None) == "install":
-                venv = install(); print(f"Phonon sidecar installed: {venv / 'bin' / 'python'}")
+            if cmd == "install":
+                raw_port = setting("port", None)
+                if raw_port not in (None, "") and str(raw_port) != str(cfg.port):
+                    print(f"warning: port setting {raw_port!r} is not a usable TCP port; using {cfg.port}")
+                _report_prune(cfg, setting)  # daemon not yet started: safe to prune
+                service.install(cfg)
                 print("Next: hermes config set tts.provider phonon")
-            elif getattr(args, "phonon_command", None) == "status":
-                py = venv_dir() / "bin" / "python"
-                if not py.is_file(): print(f"not installed: {py}"); return 1
-                out = subprocess.run([str(py), "-c",
-                    "import ptts, numpy, safetensors, huggingface_hub; "
-                    "print(getattr(ptts, '__version__', 'ok'))"],
-                                     capture_output=True, text=True,
-                                     env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"})
-                print(f"{py}: {out.stdout.strip() or out.stderr.strip()}")
-                if out.returncode != 0: return 1
+            elif cmd == "status":
+                print(json.dumps(service.status(cfg), indent=2))
+            elif cmd == "restart":
+                if prune_settings(setting)[0]:
+                    service.stop(cfg)  # prune only while the daemon is stopped
+                    _report_prune(cfg, setting)
+                service.restart(cfg)
+                print(f"Restarted {cfg.label}.")
+            elif cmd == "uninstall":
+                service.uninstall(cfg, purge=args.purge)
+                print("Removed." + (" Environment and weights deleted." if args.purge else ""))
             else:
-                print("Usage: hermes phonon {install|status}"); return 2
-        except Exception as exc: print(f"error: {exc}"); return 1
+                print("Usage: hermes phonon {install|status|restart|uninstall}")
+                return 2
+        except Exception as exc:
+            print(f"error: {exc}")
+            if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+                print(exc.stderr.decode(errors="replace").strip())
+            return 1
         return 0
     return handler

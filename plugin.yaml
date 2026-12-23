@@ -18,7 +18,7 @@ provides_hooks: []
 config_schema:
   checkpoint:
     type: str
-    default: hf://gradium/phonon-31m-en
+    default: 31m-en
     label: Checkpoint (model)
     description: "Checkpoint: an alias (31m-en, 40m-en, 40m-fr, 40m-de, 40m-es, 40m-pt, 40m-multilingual), an hf://owner/name[@revision] repo, or a local checkpoint directory. 40m-multilingual is gated (CC BY-NC): accept its terms on huggingface.co and run `hf auth login`. tts.model, when set, wins. Named checkpoint because Hermes plugin settings reserve the key name model."
   voice:
@@ -63,9 +63,9 @@ config_schema:
     description: "Language the text is normalized as (en, fr, de, es, pt, ...). Empty = derive from the model name (phonon-40m-fr -> fr, else en). `none` hands the text to the tokenizer as written (skips rewrites)."
   threads:
     type: int
-    default: 0
+    default: 4
     label: CPU threads
-    description: "Threads for tensor ops (0 = ptts default, one per logical core)."
+    description: "Daemon-wide CPU thread pool, set once before the first model loads (0 = ptts default, one per logical core). Later profiles share the first render's value. Default 4: 20-render soaks at 2/4/8 all beat native (median 0.05–0.07 s vs 0.10 s) with no separation between them."
   voice_catalog:
     type: str
     default: ""
@@ -81,3 +81,28 @@ config_schema:
     default: false
     label: Voice-bubble delivery
     description: "Opt in so the gateway converts renders to Opus for native voice bubbles (Telegram et al.) instead of attaching plain audio."
+  port:
+    type: int
+    default: 8771
+    label: Daemon port
+    description: "Loopback port of the always-on Phonon daemon. Change it, then run `hermes phonon restart` — the service is re-rendered with the new port (no reinstall needed)."
+  service_dir:
+    type: str
+    default: ""
+    label: Daemon service directory
+    description: "Directory holding the daemon venv, server copy and HF cache. Empty = the shared default (~/Library/Application Support/hermes-phonon-tts on macOS, ~/.local/share/hermes-phonon-tts on Linux). Changing it requires `hermes phonon install` (rebuilds the venv there); `restart` alone does not move it."
+  idle_evict_seconds:
+    type: int
+    default: 900
+    label: Idle eviction (seconds)
+    description: "Lazy daemon idle eviction: after this many seconds with no render, the next render evicts ALL resident engines (close()) and loads fresh — no background thread. 0 keeps one engine warm at ~250 MB; >0 trades ~1 s reload after idle for lower RSS. Daemon env PHONON_IDLE_EVICT_SECONDS overrides per request."
+  prune_caches:
+    type: bool
+    default: false
+    label: Prune stale caches on install/restart
+    description: "Opt in to a deterministic prune on `hermes phonon install` / `restart` (before the daemon starts): blend-*.safetensors older than prune_caches_max_age_days and HF hub snapshots not accessed within that age. Never touches the venv or a healthy daemon's loaded weights. Reports paths + bytes freed. Default off."
+  prune_caches_max_age_days:
+    type: int
+    default: 30
+    label: Cache prune max age (days)
+    description: "Only used when prune_caches is true. Entries older / not accessed within this many days are removed."

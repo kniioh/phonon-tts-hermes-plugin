@@ -1,4 +1,4 @@
 ptts==0.10.0
-numpy
-safetensors
-huggingface_hub
+numpy>=2.0,<3
+safetensors>=0.4,<1
+huggingface_hub>=0.24,<3
