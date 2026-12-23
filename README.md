@@ -1,18 +1,16 @@
 # phonon-tts — local Phonon speech for Hermes Agent
 
-A Hermes voice plugin that speaks replies using
-[Phonon](https://huggingface.co/gradium), through the
-[`ptts`](https://github.com/gradium-ai) Python API. Everything runs on your
-machine — no cloud, no account. You get 165 voices across 15 languages,
-numbers and times read aloud ("3:30 pm", not "three thirty pm" spelled out
-as digits), and per-profile model, voice and seed settings.
+Hermes TTS plugin for [Phonon](https://huggingface.co/gradium) via the
+[`ptts`](https://github.com/gradium-ai) Python API. Local inference only:
+165 catalog voices, 15 languages, rewrites that read numbers, times,
+dates and phone numbers aloud, per-profile model/voice/seed settings.
 
 ## Install
 
-Each profile needs its own install, because the plugin's own Python
-environment lives in that profile's home (`$HERMES_HOME/phonon-venv`).
+Each profile needs its own install: the sidecar venv lives at
+`$HERMES_HOME/phonon-venv`.
 
-1. Put this folder at `~/.hermes/plugins/phonon-tts/` (it survives
+1. Put this folder at `~/.hermes/plugins/phonon-tts/` (survives
    `hermes update`; no git repo needed). For a named profile, link it in:
 
    ```bash
@@ -25,14 +23,14 @@ environment lives in that profile's home (`$HERMES_HOME/phonon-venv`).
    hermes plugins enable phonon-tts
    ```
 
-3. Set up the plugin's own environment (ptts 0.10.0 and friends — nothing
-   goes into Hermes' own Python):
+3. Build the sidecar venv (ptts 0.10.0 + numpy + safetensors +
+   huggingface_hub; nothing is imported inside the Hermes process):
 
    ```bash
    hermes phonon install
    ```
 
-4. Turn it on for a profile (`~/.hermes/profiles/<profile>/config.yaml`, or
+4. Opt in, per profile (`~/.hermes/profiles/<profile>/config.yaml`, or
    `~/.hermes/config.yaml` for the default profile):
 
    ```yaml
@@ -42,24 +40,18 @@ environment lives in that profile's home (`$HERMES_HOME/phonon-venv`).
      entries:
        phonon-tts:
          settings:
-           voice: Zoey          # a voice name or id (see "Voices")
+           voice: Zoey          # catalog voice name or id (see "Voices")
    tts:
-     provider: phonon           # this is the switch that turns it on
+     provider: phonon           # opt-in switch
    ```
 
-   **First time you use a voice, it may take a moment.** The voice
-   downloads once, then it's ready. If the first try is slow or fails,
-   just try again — the next one will be quick. To avoid the wait, use
-   the voice once after installing, before your first real reply.
-   (Under the hood: a first render waits up to 60 seconds for the
-   download, then retries once; Hermes' warm-up only gets the
-   configured voice ready, so a voice picked for one reply still
-   downloads the first time it's used.)
-
-   Model weights (~100 MB) and voice data download automatically into
-   the shared Hugging Face cache on first use, at one fixed catalog
-   revision per request, so a moving branch can't mix versions.
-   Local voice catalogs never fall back to the Hub.
+   **First use of a voice may take a moment.** Weights (~100 MB) and
+   voice data download once into the shared Hugging Face cache, at one
+   fixed catalog revision per request. A first render waits up to 60
+   seconds for the download, then retries once; Hermes' warm-up only
+   gets the configured voice ready. To avoid the wait, use the voice
+   once after installing, before the first real reply. Local catalogs
+   (JSONL/folder) never fall back to the Hub.
 
 ## Install (Git URL)
 
@@ -69,78 +61,87 @@ hermes phonon install
 hermes phonon status
 ```
 
-Then opt in as above (`tts.provider: phonon`). The Git install places the
-plugin under the profile's plugins directory; `hermes phonon install`
-still sets up the environment per `HERMES_HOME`. No Hermes-venv packages
-are installed.
+Then opt in as above (`tts.provider: phonon`). The Git install places
+the plugin under the profile's plugins directory; `hermes phonon
+install` still builds the sidecar venv per `HERMES_HOME`. No
+Hermes-venv packages are installed.
 
 ## Provisional catalog install
 
-A draft catalog entry is at `plugin-catalog/phonon-tts.yaml` (draft only —
-not submitted, tagged, or released). A provisional catalog install is
-expected to install the exact Git pin in that draft, then needs the same
-steps above: enable the plugin, run `hermes phonon install`, and opt in
-with `tts.provider: phonon`. Catalog install alone doesn't set up the
-environment, because this plugin runs outside Hermes' Python
-(`python_runtime: external`).
+Draft catalog entry: `plugin-catalog/phonon-tts.yaml` (DRAFT ONLY —
+not submitted, tagged, or released). A provisional catalog install
+installs the exact Git pin in that draft, then needs the same steps
+above: enable, `hermes phonon install`, opt in with
+`tts.provider: phonon`. Catalog install alone does not build the
+sidecar venv (`python_runtime: external`).
 
-## What the plugin installs
+## Sidecar dependencies
 
-`requirements.txt` is the one list of what the plugin's own environment
-needs:
+`requirements.txt` is the sole sidecar dependency declaration:
 
-| Package | Constraint | Tested on (macOS arm64, Python 3.12) |
+| Package | Constraint | Tested resolved (macOS arm64, Python 3.12) |
 |---|---|---|
 | ptts | `==0.10.0` | 0.10.0 |
 | numpy | `>=2.0,<3` | 2.5.5 |
 | safetensors | `>=0.4,<1` | 0.8.0 |
 | huggingface_hub | `>=0.24,<3` | 2.8.0 |
 
-They come from PyPI via `uv`, into `$HERMES_HOME/phonon-venv` (Python
-3.12). There is no `pyproject.toml` and nothing lands in the Hermes venv.
-To check a fresh install worked, run `hermes phonon install` followed by
-`hermes phonon status`.
+Wheels come from PyPI via `uv pip install -r requirements.txt` into
+`$HERMES_HOME/phonon-venv` (Python 3.12). No `pyproject.toml`, no
+`python_dependencies`, nothing installed into the Hermes venv.
+`hermes plugins validate PATH --install-deps` proves the external/uv
+check only; it does not install these packages. The fresh-install
+proof is `hermes phonon install` followed by `hermes phonon status`.
 
-## How it works (and what leaves the machine)
+## Disclosure
 
-- Speech is made locally, in a sidecar worker. The plugin only starts
-  `uv` and the sidecar's Python, one at a time — no shell, and nothing
-  from ptts or its friends is imported inside Hermes itself.
-- The first time, model weights, voice-catalog data, and any missing
-  voice sounds download from Hugging Face into the shared cache.
-  Later renders reuse the cache. Local voice files (`.safetensors`,
-  or a ~10 s audio clip) are read from your disk; blended voices are
-  cached under `~/.cache/hermes/phonon-blends/`.
-- The default model needs no account or key. Some larger models are
-  "gated" — you have to accept their terms on Hugging Face first (and
-  the multilingual one is non-commercial only). Those are **not part
-  of the catalog-supported set**: Hermes has no Hugging Face sign-in
-  route, and the plugin doesn't read your credentials itself. For
-  catalog installs, use a public model; gated use means signing in
-  with `hf auth login` yourself, outside Hermes.
-- Tested on macOS arm64 (Python 3.12, Hermes v1.0.8). Linux is not
-  tested in this build yet.
+- Inference is local, in a long-lived sidecar worker. The plugin
+  spawns only argv-only `uv` and sidecar-Python subprocesses (no
+  shell); no ptts/numpy/safetensors/huggingface_hub import happens in
+  the Hermes process.
+- First use lazily downloads, from Hugging Face, model weights,
+  voice-catalog metadata (`voices.jsonl`), and missing voice
+  embeddings into the shared HF cache. Later renders reuse the
+  cache. Local voice files (`.safetensors`, ~10 s audio) are read
+  locally; blend embeddings are cached under
+  `~/.cache/hermes/phonon-blends/`, keyed by content hash.
+- The default public model (`gradium/phonon-31m-en`) needs no
+  credentials. Gated checkpoints (e.g. `40m-multilingual`, CC BY-NC)
+  are **not part of the catalog-supported set**: Hermes has no
+  Hugging Face credential route, and the plugin reads no credential
+  store itself (the sidecar's `huggingface_hub` performs the implicit
+  Hub credential-store / `HF_TOKEN` lookup any Hub client would).
+  Until a Hermes Hub credential route exists, use a public checkpoint
+  for catalog installs; gated use is a user-side `hf auth login`
+  outside Hermes routing, documented here only as a limitation, not
+  a catalog-supported path.
+- Blend caches and voice-catalog caches are per-lease; `release()`
+  clears the in-memory caches. `PHONON_PYTHON` overrides the sidecar
+  Python; without it, `$HERMES_HOME/phonon-venv/bin/python` is used.
+- Limitations: tested on macOS arm64 (Python 3.12, Hermes v1.0.8);
+  Linux untested in this build. `speed` is a soft, saturating
+  conditioner, not a clock. Streaming is not opted into.
 
 ## SDK / legacy registration
 
 The plugin still uses the legacy `register(ctx)` entry point and
 `requires_hermes: >=0.22.2`. The installed Hermes release has no
 importable `hermes_sdk` and no `hermes plugins manifest` /
-`validate --require-sdk`, so an SDK migration isn't possible yet.
+`validate --require-sdk`, so an SDK migration is not possible yet.
 The upstream SDK grace period is a catalog CI policy (warn, then
-reject), not a runtime guarantee. Recheck the released SDK at
-submission time; migrate in its own step only if `hermes_sdk`
+reject), not an installed-runtime guarantee. Recheck the released
+SDK at submission time; migrate in its own card only if `hermes_sdk`
 imports and the validator supports it.
 
 ## Voices
 
 `ptts.catalog_voices()` lists the current catalog (165 voices at the
-ptts-pinned default catalog revision). `tts.voice` or `settings.voice`
-accepts a catalog **name** (`Zoey`, `Maeve`, `Easton`…), a catalog
-**voice id**, the checkpoint's own `default` voice (the default), or a
-path to a `.safetensors` voice or a ~10 s audio file to clone. An
-unknown name fails loudly with the catalog count instead of silently
-falling back:
+ptts-pinned default catalog revision). `tts.voice` or
+`settings.voice` accepts a catalog **name** (`Zoey`, `Maeve`,
+`Easton`…), a catalog **voice id**, the checkpoint's own `default`
+voice (the default), or a path to a `.safetensors` voice or a ~10 s
+audio file to clone. An unknown name fails loudly with the catalog
+count instead of silently falling back:
 
 ```
 unknown Phonon voice 'Nobody999': not a catalog voice name or id (165 in the catalog) and
@@ -149,15 +150,15 @@ not the checkpoint's 'default' voice; `ptts.catalog_voices()` lists them
 
 ## Rewrites
 
-`TTS(rewrites=…)` controls how text is tidied before it becomes speech
-(numbers, currency, codes, emails, abbreviations, and so on).
-`default` tidies those; **`all` also reads out phones, times and
-dates** (`"3:30 pm"`, `"0800 555 1234"`, `"5/11"`) — the plugin's
-default, because agent replies are full of them; `none` (or
-`lang: none`) leaves the text exactly as written. Comma-separated
-rule names pass through as given. This is not cosmetic: the same
-sentence renders byte-differently with `all` vs `default` vs `none`
-(verified on ptts 0.10.0).
+`TTS(rewrites=…)` controls which normalization rules run before
+tokenizing (numbers, currency, codes, emails, urls, abbreviations,
+elongations, local-dates…). `default` runs those; **`all` also reads
+out phones, times and dates** (`"3:30 pm"`, `"0800 555 1234"`,
+`"5/11"`) — the plugin's default, because agent replies are full of
+them; `none` (or `lang: none`) hands raw text to the tokenizer.
+Comma-separated rule names pass through verbatim. This is not
+cosmetic: the same sentence renders byte-differently with `all` vs
+`default` vs `none` (verified on ptts 0.10.0).
 
 ## Settings (`plugins.entries.phonon-tts.settings`)
 
@@ -177,13 +178,14 @@ sentence renders byte-differently with `all` vs `default` vs `none`
 | `device` | `""` (= auto) | Where to run: `auto`, `cpu`, `metal`, `cuda`, `vulkan`. Blank = automatic. |
 | `voice_compatible` | `false` | On: the gateway turns renders into voice bubbles (Telegram-style) instead of audio attachments. |
 
-Per-reply overrides (top-level `tts.voice` / `tts.model` / `tts.speed`)
-win over the settings.
+Per-reply overrides (top-level `tts.voice` / `tts.model` /
+`tts.speed`) win over the settings.
 
 ## Gated models
 
-The `40m-multilingual` model is CC BY-NC and gated on the Hub. Until
-you accept its terms it fails with a helpful message (verified):
+The `40m-multilingual` checkpoint is CC BY-NC and gated on the Hub.
+Until access is accepted it fails with an actionable message
+(verified):
 
 ```
 Phonon model gradium/phonon-40m-multilingual is gated on Hugging Face: accept its terms at
@@ -193,41 +195,55 @@ https://huggingface.co/gradium/phonon-40m-multilingual with the signed-in accoun
 
 ## Speed
 
-Phonon has no speed knob, so the plugin nudges it instead: `speed`
-(default `1.0`) maps onto a duration conditioner. Measured on ptts
-0.10.0, the direction is right (faster → shorter) but it's **soft and
-saturating** — `speed: 2.0` came out ≈20 % shorter (3.28 s → 2.64 s),
-not half. Treat it as a nudge, not a clock. `speed: 1.0` sends no flag
-at all; on the reused engine it clears any earlier speed setting.
+Phonon has no speed parameter. The persistent settings `speed`
+(default `1.0`) maps onto the `duration_delta` conditioner as
+`delta = clamp(1/speed − 1, −0.5, +2.0)`; per-reply `tts.speed`
+still wins over the settings value. Measured on ptts 0.10.0: the
+sign is right (faster → shorter) but the conditioner is **soft and
+saturating** — a `speed: 2.0` reply came out ≈20 % shorter (3.28 s
+→ 2.64 s), not half. Treat it as a nudge, not a clock; `speed: 1.0`
+sends no flag at all; on the reused engine it calls
+`set_conditions({})`, clearing any prior duration_delta
+conditioning.
 
 ## Voice blends
 
-The `voice` setting can mix voices together:
+The `voice` setting can blend catalog voices:
 
 ```yaml
-voice: "Brooklyn:0.7+Zoey:0.3"   # weighted blend, weights add up to 1
-voice: "Brooklyn+Zoey"           # plain names = equal weight, 50/50
-voice: "Brooklyn"                # a single voice, unchanged
+voice: "Brooklyn:0.7+Zoey:0.3"   # weighted blend, weights normalize to 1
+voice: "Brooklyn+Zoey"           # bare names = weight 1.0 each -> 50/50
+voice: "Brooklyn"                # single voice, unchanged
 ```
 
-Each blend is pre-computed once and cached under
-`~/.cache/hermes/phonon-blends/`, keyed by the actual voice files and
-weights (not just the names), so the same blend always reuses the same
-cached sound. Because a blend is a pre-computed voice, `cfg_coef` ≠ 1.0
-is dropped for blends (same as catalog voices).
+Blends weighted-average the `speaker_wavs` `[1, 512, 125]` F32
+tensors from the effective catalog (the `voice_catalog` setting,
+or the ptts-pinned default — resolved once, at an immutable sha
+for HF catalogs) (entries resolve by catalog **name or voice_id**,
+or a `.safetensors` path), write a cached `.safetensors` under
+`~/.cache/hermes/phonon-blends/` keyed by a content hash of the
+resolved files' bytes + normalized weights (not voice names), and
+register it with `TTS.add_voice("blend-<hash>", path)` (the stem
+of the cached file, unique per blend). CFG caveat: a blend is a
+precomputed embedding, so `cfg_coef` ≠ 1.0 is dropped for blends
+(same as catalog voices).
 
-## Under the hood (ptts 0.10.0)
+## Engine notes (ptts 0.10.0)
 
-* A long-lived sidecar worker (`sidecar.py --worker`) keeps one cached
-  `ptts.TTS(...)` instance per (model, lang, rewrites, quant, device,
-  voice_catalog) — reused across renders, including the 1.5×→1.0×→0.5×→1.0×
-  speed sequence (only the speed setting changes per render). Each
-  chunk calls `synth(...)` and the float32 waveform is written as a
-  24 kHz mono int16 WAV; per the Hermes provider contract the plugin
-  returns the `.wav` path and Hermes converts for MP3/Opus.
-* `is_available()` and `hermes phonon status` just check that ptts,
-  numpy, safetensors and huggingface_hub import in the venv Python —
-  a partial venv reports not-ready. No model load, no network.
+* A long-lived sidecar worker (`sidecar.py --worker`) holds one
+  cached `ptts.TTS(model, lang=…, rewrites=…, quant=…, device=…,
+  voice_catalog=…)` instance per (model, lang, rewrites, quant,
+  device, voice_catalog) — the same engine is reused across
+  renders, including the 1.5×→1.0×→0.5×→1.0× speed sequence (only
+  `set_conditions` changes per render). Each chunk calls
+  `synth(text, voice=…, temperature=…, seed=…, cfg_coef=…)` and
+  the float32 waveform is written as a 24 kHz mono int16 WAV; per
+  the Hermes provider contract the plugin returns the `.wav` path
+  and Hermes converts for MP3/Opus.
+* `is_available()` and `hermes phonon status` import-check ptts,
+  numpy, safetensors and huggingface_hub in the venv Python — a
+  partial venv reports not-ready (non-zero) — no model load, no
+  network, picker-safe.
 * Streaming (`streams_pcm`) is not opted into in v1: per-sentence
   synthesis covers it.
 
@@ -241,5 +257,5 @@ cd ~/.hermes/plugins/phonon-tts && uv run --with-requirements requirements.txt -
 
 Tests: settings resolution/precedence, rewrites forwarding, voice
 resolution, model aliases, speed→duration mapping, gated-error
-mapping, catalog parsing, synthesize temp-file handling, engine-cache
-condition reset, catalog-root resolution.
+mapping, catalog parsing, synthesize temp-file handling,
+engine-cache condition reset, catalog-root resolution.
