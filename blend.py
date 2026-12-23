@@ -176,6 +176,29 @@ class Catalog:
         return f"hf://{self.repo}@{self.sha}" if self.repo and self.sha else None
 
     @property
+    def forward(self) -> str | None:
+        """Value to pass as ``voice_catalog`` to the TTS ctor: pinned HF URI,
+        or the explicit local path (file or dir) — never dropped."""
+        if self.pinned:
+            return self.pinned
+        if self.roots:
+            return str(self.roots[0])
+        return None
+
+    @property
+    def manifest(self) -> set[str]:
+        """Names/ids declared in the pinned manifest, regardless of whether
+        the embedding file is already on disk (cold-catalog validation)."""
+        names: set[str] = set()
+        for root in self.roots:
+            for jsonl in _jsonl_files(root):
+                for entry, _dest in _entries(jsonl, strict=self.is_local):
+                    for key in (entry.get("name"), entry.get("voice_id")):
+                        if key:
+                            names.add(str(key))
+        return names
+
+    @property
     def index(self) -> dict[str, Path]:
         if self._index is None:
             idx: dict[str, Path] = {}
@@ -272,6 +295,8 @@ def resolve_voice(voice: str, *, catalog_roots: Iterable[Path] | None = None,
     ``catalog_roots`` or a local ``voice_catalog``) never fall back to the
     Hub: a listed-but-missing file fails with no Hub call.
     """
+    if voice.endswith(".safetensors") and Path(voice).is_file():
+        return Path(voice)  # direct path: no catalog resolution / Hub call
     if catalog is not None:
         return catalog.resolve(voice)
     return resolve_catalog(voice_catalog, catalog_roots=catalog_roots).resolve(voice)
@@ -311,8 +336,11 @@ def blend_voices(entries: Iterable[Mapping[str, object]], *, cache_dir: Path | N
     if not parsed or sum(w for _, w in parsed) <= 0:
         raise BlendError("blend needs at least one entry with weight > 0")
 
-    cat = catalog or resolve_catalog(voice_catalog, catalog_roots=catalog_roots)
-    resolved = [(cat.resolve(v), w) for v, w in parsed]
+    if all(v.endswith(".safetensors") and Path(v).is_file() for v, _w in parsed):
+        resolved = [(Path(v), w) for v, w in parsed]  # direct-only: defer catalog/Hub
+    else:
+        cat = catalog or resolve_catalog(voice_catalog, catalog_roots=catalog_roots)
+        resolved = [(cat.resolve(v), w) for v, w in parsed]
     total = sum(w for _, w in resolved)
     resolved = [(p, w / total) for p, w in resolved]
 

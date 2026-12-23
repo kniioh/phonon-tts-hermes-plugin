@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from agent.tts_provider import TTSProvider
-from .blend import BlendError, Catalog, blend_voices, resolve_catalog
+from .blend import BlendError, Catalog, blend_voices, effective_voice_catalog, resolve_catalog
 
 Setting = Callable[[str, Any], Any]
 logger = logging.getLogger(__name__)
@@ -192,7 +192,7 @@ class PhononTTSProvider(TTSProvider):
             chosen = str(entries[0]["voice"])
         if catalog is not None and catalog.repo:
             if (chosen != DEFAULT_VOICE and not chosen.endswith(_VOICE_PATHISH)
-                    and "/" not in chosen and chosen not in catalog.index):
+                    and "/" not in chosen and chosen not in catalog.manifest):
                 raise PhononError(f"unknown Phonon voice {chosen!r}: not in pinned "
                                   f"catalog {catalog.pinned} and not the checkpoint's "
                                   f"'{DEFAULT_VOICE}' voice")
@@ -230,10 +230,15 @@ class PhononTTSProvider(TTSProvider):
         voice; 2+ entries blend into a cached .safetensors (still precomputed,
         so CFG stays 1.0-only — see _cfg_coef)."""
         raw = (voice or self._setting("voice", None) or DEFAULT_VOICE).strip()
-        cat = self._catalog() if self._voice_catalog() else None
+        entries = parse_voice_string(raw) if ("+" in raw or (":" in raw and not raw.startswith("."))) else None
+        direct_only = bool(entries) and len(entries) > 1 and all(
+            str(e["voice"]).endswith(".safetensors") and Path(str(e["voice"])).is_file()
+            for e in entries)
+        cat = self._catalog() if self._voice_catalog() and not direct_only else None
         if "+" not in raw and ":" not in raw:
             return self._voice(raw, catalog=cat), False, cat
-        entries = parse_voice_string(raw)
+        if entries is None:
+            entries = parse_voice_string(raw)
         if len(entries) == 1:
             return self._voice(entries[0]["voice"], catalog=cat), False, cat
         try:
@@ -344,8 +349,8 @@ class PhononTTSProvider(TTSProvider):
         cat = catalog
         if self._voice_catalog() and not _catalog_resolved:
             cat = self._catalog()  # fatal on failure: never a floating hf:// catalog
-        if cat is not None and cat.pinned:
-            ctor["voice_catalog"] = cat.pinned
+        if cat is not None and cat.forward:
+            ctor["voice_catalog"] = cat.forward
         kwargs: dict[str, Any] = {"voice": self._voice(voice, catalog=cat),
                                   "temperature": self._temperature()}
         if self._seed() is not None:

@@ -431,10 +431,10 @@ def test_warm_three_callers_start_once(monkeypatch):
 
 
 def test_public_synthesis_moving_ref_stays_at_metadata_sha(monkeypatch, tmp_path):
-    """Real cached ref moves A->B after metadata probe; public synthesize()
-    must still fetch embeddings at A and pass hf://repo@A to TTS."""
+    """Ref resolves A first, then B after first fetch: one resolution, A-only
+    metadata/children, A at TTS, and the A-weighted blend tensor."""
     import numpy as np
-    from safetensors.numpy import save_file
+    from safetensors.numpy import load_file, save_file
     sha_a, sha_b = "a" * 40, "b" * 40
     snap_a = tmp_path / "snapshots" / sha_a
     (snap_a / "voices").mkdir(parents=True)
@@ -442,26 +442,32 @@ def test_public_synthesis_moving_ref_stays_at_metadata_sha(monkeypatch, tmp_path
         '{"name": "One", "voice_id": "one1", "filename": "voices/one.safetensors"}\n'
         '{"name": "Two", "voice_id": "two2", "filename": "voices/two.safetensors"}\n')
     moved = {"v": False}
+    downloads, resolutions = [], []
     def fake_download(repo_id, filename, revision, local_files_only=False):
         if local_files_only:
-            return snap_a / filename
+            raise FileNotFoundError("no cached snapshot")  # force repo_info resolution
+        downloads.append((filename, revision))
         assert revision == sha_a, f"download at {revision}"
         if filename.endswith(".safetensors"):
-            # Materialize the missing embedding at A only (never at B).
             dest = snap_a / filename
-            dest.parent.mkdir(parents=True, exist_ok=True)
             if not dest.exists():
-                save_file({"speaker_wavs": np.full((1, 512, 125), 1.0, dtype=np.float32)}, str(dest))
-            moved["v"] = True  # ref now points at B for any later resolution
+                val = 1.0 if "one" in filename else 3.0  # distinct A tensors
+                save_file({"speaker_wavs": np.full((1, 512, 125), val, dtype=np.float32)}, str(dest))
+        moved["v"] = True  # after first fetch, ref points at B
         return snap_a / filename
     monkeypatch.setattr("huggingface_hub.hf_hub_download", fake_download)
-    class Info: sha_id = sha_b
-    monkeypatch.setattr("huggingface_hub.HfApi.repo_info", lambda self, repo, revision=None: Info())
-    seen = {}
+    class Info:
+        @property
+        def sha_id(self): return sha_b if moved["v"] else sha_a
+    def repo_info(self, repo, revision=None):
+        resolutions.append(revision)
+        return Info()
+    monkeypatch.setattr("huggingface_hub.HfApi.repo_info", repo_info)
+    seen, added = {}, {}
     class FakeEngine:
         def __init__(self, model, **kw): seen.update(kw)
         def set_conditions(self, c): pass
-        def add_voice(self, *a, **k): pass
+        def add_voice(self, name, path): added[name] = path
         def synth(self, text, **k):
             return np.full(2400, 0.1, dtype=np.float32)
     import sys, types
@@ -469,8 +475,62 @@ def test_public_synthesis_moving_ref_stays_at_metadata_sha(monkeypatch, tmp_path
     monkeypatch.setitem(sys.modules, "ptts", fake)
     prov = make_provider(voice_catalog="hf://owner/repo@main", checkpoint="31m-en")
     out = prov.synthesize("Hi", str(tmp_path / "o.wav"), voice="One:0.5+Two:0.5")
+    assert len(resolutions) == 1, resolutions  # exactly one ref resolution
+    assert all(rev == sha_a for _, rev in downloads), downloads  # A-only metadata + children
+    assert seen["voice_catalog"] == f"hf://owner/repo@{sha_a}"
+    assert np.allclose(load_file(added[list(added)[0]] )["speaker_wavs"], 2.0)  # A tensor (1+3)/2
+    assert Path(out).stat().st_size > 44
+
+def test_cold_single_voice_validated_from_manifest_not_disk(monkeypatch, tmp_path):
+    """Manifest declares One, embedding not yet on disk: single voice passes,
+    engine gets pinned A (no on-disk index check)."""
+    import numpy as np
+    from safetensors.numpy import save_file
+    sha_a = "a" * 40
+    snap = tmp_path / "snapshots" / sha_a
+    (snap / "voices").mkdir(parents=True)
+    (snap / "voices.jsonl").write_text(
+        '{"name": "One", "voice_id": "one1", "filename": "voices/one.safetensors"}\n')
+    def fake_download(repo_id, filename, revision, local_files_only=False):
+        if local_files_only: raise FileNotFoundError("cold")
+        assert revision == sha_a
+        return snap / filename
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", fake_download)
+    class Info: sha_id = sha_a
+    monkeypatch.setattr("huggingface_hub.HfApi.repo_info", lambda self, repo, revision=None: Info())
+    seen = {}
+    class FakeEngine:
+        def __init__(self, model, **kw): seen.update(kw)
+        def set_conditions(self, c): pass
+        def add_voice(self, *a, **k): pass
+        def synth(self, text, **k): return np.full(2400, 0.1, dtype=np.float32)
+    import sys, types
+    fake = types.ModuleType("ptts"); fake.TTS = FakeEngine; fake.set_num_threads = lambda n: None
+    monkeypatch.setitem(sys.modules, "ptts", fake)
+    prov = make_provider(voice_catalog="hf://owner/repo@main", checkpoint="31m-en")
+    out = prov.synthesize("Hi", str(tmp_path / "o.wav"), voice="One")
     assert seen["voice_catalog"] == f"hf://owner/repo@{sha_a}"
     assert Path(out).stat().st_size > 44
+
+def test_local_catalog_forwarded_to_ctor(monkeypatch, tmp_path):
+    import numpy as np
+    from safetensors.numpy import save_file
+    d = tmp_path / "cat"; (d / "voices").mkdir(parents=True)
+    (d / "voices.jsonl").write_text('{"name": "X", "voice_id": "x1", "filename": "voices/x.safetensors"}\n')
+    save_file({"speaker_wavs": np.zeros((1, 512, 125), dtype=np.float32)}, str(d / "voices" / "x.safetensors"))
+    seen = {}
+    class FakeEngine:
+        def __init__(self, model, **kw): seen.update(kw)
+        def set_conditions(self, c): pass
+        def add_voice(self, *a, **k): pass
+        def synth(self, text, **k): return np.full(2400, 0.1, dtype=np.float32)
+    import sys, types
+    fake = types.ModuleType("ptts"); fake.TTS = FakeEngine; fake.set_num_threads = lambda n: None
+    monkeypatch.setitem(sys.modules, "ptts", fake)
+    prov = make_provider(voice_catalog=str(d), checkpoint="31m-en")
+    prov.list_voices = lambda: [{"id": "X", "voice_id": "x1"}]
+    prov.synthesize("Hi", str(tmp_path / "o.wav"), voice="X")
+    assert seen["voice_catalog"] == str(d)
 
 def test_failed_pin_is_fatal_for_synthesis(monkeypatch, tmp_path):
     monkeypatch.setattr("huggingface_hub.hf_hub_download",

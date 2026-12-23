@@ -140,7 +140,7 @@ embedding, so `cfg_coef` ≠ 1.0 is dropped for blends (same as catalog voices).
 Unit tests mock `ptts.TTS` (no live model, no network):
 
 ```bash
-cd ~/.hermes/plugins/phonon-tts && uv run --python ~/.hermes/hermes-agent/.venv/bin/python -r requirements.txt python -m pytest tests/   # or: python -m pytest tests/ in a venv with requirements.txt installed
+cd ~/.hermes/plugins/phonon-tts && uv run --with-requirements requirements.txt --with pytest python -m pytest tests/
 ```
 
 Tests: settings resolution/precedence, rewrites forwarding, voice resolution, model aliases,
