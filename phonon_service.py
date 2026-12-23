@@ -300,7 +300,8 @@ def _wait_absent_darwin(cfg, run, attempts=10) -> bool:
     expected = f'Could not find service "{cfg.label}" in domain'
     for _ in range(attempts):
         r = run(["launchctl", "print", target], check=False, capture_output=True)
-        if r.returncode == 113 and expected in r.stderr.decode(errors="replace"):
+        if r.returncode == 113 and expected in [
+            line.strip() for line in r.stderr.decode(errors="replace").splitlines()]:
             return True
         _sleep(0.3)
     return False

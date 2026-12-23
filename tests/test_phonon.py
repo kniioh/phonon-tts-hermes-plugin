@@ -810,3 +810,15 @@ def test_uninstall_loaded_job_with_absence_text_in_path_keeps_descriptor(monkeyp
     with pytest.raises(RuntimeError):
         svc.uninstall(cfg, purge=False, run=run)
     assert cfg.plist_path.exists()
+
+
+def test_uninstall_absence_line_near_miss_keeps_descriptor(monkeypatch, tmp_path):
+    svc, CP = _darwin_cfg(monkeypatch, tmp_path)
+    cfg = svc.ServiceConfig(port=8771, service_dir=tmp_path / "svc", descriptor_dir=tmp_path / "desc")
+    cfg.plist_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg.plist_path.write_text("x")
+    def run(cmd, **kw):  # rc 113 but diagnostic is only a near-miss / quoted inside another error
+        return CP(cmd, 113, stdout=b"", stderr=f'Bad request.\nnote: Could not find service "{cfg.label}" in domainish'.encode())
+    with pytest.raises(RuntimeError):
+        svc.uninstall(cfg, purge=False, run=run)
+    assert cfg.plist_path.exists()
