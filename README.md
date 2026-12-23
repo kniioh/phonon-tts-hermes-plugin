@@ -52,6 +52,81 @@ so each profile home needs its own install):
    mix metadata and embeddings from different revisions. Local catalogs
    (JSONL/folder) never fall back to the Hub.
 
+## Install (Git URL)
+
+```bash
+hermes plugins install https://github.com/kniioh/phonon-tts-hermes-plugin --enable
+hermes phonon install
+hermes phonon status
+```
+
+Then opt in as above (`tts.provider: phonon`). The Git install places the plugin
+under the profile's plugins directory; `hermes phonon install` still builds the
+sidecar venv per `HERMES_HOME`. No Hermes-venv packages are installed.
+
+## Provisional catalog install
+
+A draft catalog entry is at `plugin-catalog/phonon-tts.yaml` (DRAFT ONLY — not
+submitted, tagged, or released). A provisional catalog install is expected to
+install the exact Git pin in that draft, then require the same steps above:
+enable the plugin, run `hermes phonon install`, and opt in with
+`tts.provider: phonon`. Catalog install alone does not build the sidecar venv
+because the plugin uses `python_runtime: external`.
+
+## Sidecar dependencies
+
+`requirements.txt` is the sole sidecar dependency declaration:
+
+| Package | Constraint | Tested resolved (macOS arm64, Python 3.12) |
+|---|---|---|
+| ptts | `==0.10.0` | 0.10.0 |
+| numpy | `>=2.0,<3` | 2.5.5 |
+| safetensors | `>=0.4,<1` | 0.8.0 |
+| huggingface_hub | `>=0.24,<3` | 2.8.0 |
+
+Wheels come from PyPI via `uv pip install -r requirements.txt` into
+`$HERMES_HOME/phonon-venv` (Python 3.12). There is no `pyproject.toml`, no
+`python_dependencies`, and nothing is installed into the Hermes venv.
+`hermes plugins validate PATH --install-deps` on an external-runtime plugin
+proves the external/uv check only; it does not install these packages. The
+fresh-install proof is `hermes phonon install` followed by `hermes phonon status`.
+
+## Disclosure
+
+- Inference is local, in a long-lived sidecar worker. The plugin spawns only
+  argv-only `uv` and sidecar-Python subprocesses (no shell); no ptts/numpy/
+  safetensors/huggingface_hub import happens in the Hermes process.
+- First use lazily downloads, from Hugging Face, model weights, voice-catalog
+  metadata (`voices.jsonl`), and missing voice embeddings into the shared HF
+  cache. Later renders reuse the cache. Local voice files (`.safetensors`,
+  ~10 s audio) are read locally; blend embeddings are cached under
+  `~/.cache/hermes/phonon-blends/`, keyed by content hash.
+- The default public model (`gradium/phonon-31m-en`) needs no credentials.
+  Gated checkpoints (e.g. `40m-multilingual`, CC BY-NC) are **not part of the
+  catalog-supported set**: Hermes has no Hugging Face credential route, and
+  the plugin reads no credential store itself (the sidecar's
+  `huggingface_hub` performs the implicit Hub credential-store / `HF_TOKEN`
+  lookup any Hub client would). Until a Hermes Hub credential route exists,
+  use a public checkpoint for catalog installs; gated use is a user-side
+  `hf auth login` outside Hermes routing, documented here only as a
+  limitation, not a catalog-supported path.
+- Blend caches and voice-catalog caches are per-lease; `release()` clears the
+  in-memory caches. `PHONON_PYTHON` overrides the sidecar Python; without it,
+  `$HERMES_HOME/phonon-venv/bin/python` is used.
+- Limitations: tested on macOS arm64 (Python 3.12, Hermes v1.0.8); Linux
+  untested in this build. `speed` is a soft, saturating conditioner, not a
+  clock. Streaming is not opted into.
+
+## SDK / legacy registration
+
+The plugin still uses the legacy `register(ctx)` entry point and
+`requires_hermes: >=0.22.2`. The installed Hermes release has no importable
+`hermes_sdk` and no `hermes plugins manifest` / `validate --require-sdk`, so an
+SDK migration is not possible yet. The upstream SDK grace period is a catalog
+CI policy (warn, then reject), not an installed-runtime guarantee. Recheck the
+released SDK at submission time; migrate in its own card only if `hermes_sdk`
+imports and the validator supports it.
+
 ## Voices
 
 `ptts.catalog_voices()` lists the current catalog (165 voices at the ptts-pinned default catalog
