@@ -58,8 +58,8 @@ so each profile home needs its own install):
    the voice once after installing, before your first real reply.
    (Under the hood: a first render waits up to 60 seconds for the
    download, then retries once; Hermes' warm-up only primes the
-   configured voice, so per-call overrides still pay their first
-   download.)
+   configured voice, so a voice picked for one reply still downloads
+   the first time it's used.)
 
 ## Install (Git URL)
 
