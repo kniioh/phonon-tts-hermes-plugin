@@ -433,7 +433,15 @@ def start_idle_sweeper(worker, stop=None):
             if not worker.engines:
                 stop.wait(60)  # nothing resident: don't wake just to find an empty dict
                 continue
-            if stop.wait(min(60, interval)):
+            # Wake at the idle deadline (most-recent last-used + interval),
+            # not every `interval` from now: a render at t=0 with interval
+            # 10 must evict at t=10, not at the first wake after a render.
+            try:
+                deadline = max(worker._last_used.values()) + interval
+                delay = max(0.0, deadline - time.monotonic())
+            except Exception:
+                delay = min(60, interval)
+            if stop.wait(min(60, delay)):
                 break
             try:
                 if worker._evict_idle(None):
