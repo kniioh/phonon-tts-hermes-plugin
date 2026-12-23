@@ -20,7 +20,7 @@ import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterable, Optional
+from typing import Callable, Optional
 
 DEFAULT_MAX_AGE_DAYS = 30
 BLEND_CACHE_DIR = Path.home() / ".cache" / "hermes" / "phonon-blends"
@@ -53,7 +53,10 @@ def prune_blend_cache(cache_dir: Path, max_age_days: int, now: Optional[float] =
     root = cache_dir.resolve()
     cutoff = _age_cutoff(max_age_days, time.time() if now is None else now)
     for path in sorted(cache_dir.glob("blend-*.safetensors")):
-        if not path.is_file() or path.resolve().parent != root:
+        if not path.is_file():
+            continue
+        resolved = path.resolve()
+        if resolved.parent != root:
             continue
         st = path.stat()
         if st.st_mtime < cutoff:
