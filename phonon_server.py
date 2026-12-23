@@ -260,8 +260,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def serve(host: str, port: int) -> None:
+    class Server(ThreadingHTTPServer):
+        request_queue_size = 32  # bursts of simultaneous profile renders reset clients at the default 5
+        daemon_threads = True    # handler threads must not block shutdown
+
     Handler.worker = Worker()
-    server = ThreadingHTTPServer((host, port), Handler)
+    server = Server((host, port), Handler)
     log.info("phonon daemon listening on http://%s:%d", host, port)
     server.serve_forever()
 
