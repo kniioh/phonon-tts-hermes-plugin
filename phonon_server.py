@@ -22,7 +22,9 @@ import logging
 import os
 import sys
 import threading
+import time
 import wave
+from collections import OrderedDict
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -117,26 +119,154 @@ def _resolve(voice, voice_catalog, cwd=None):
 
 
 class Worker:
-    def __init__(self):
-        self.engines = {}  # ctor-key (conditions excluded) -> ptts.TTS
-        self.lock = threading.Lock()  # inference is not re-entrant; serialize renders
+    def __init__(self, max_engines=None, idle_evict_seconds=None):
+        # Lazy idle eviction: after idle_evict_seconds with no synth hit,
+        # the next synth evicts ALL resident engines (close() best-effort)
+        # and loads fresh. No background thread. PHONON_IDLE_EVICT_SECONDS
+        # (daemon env) or a per-request payload value sets it; default 900.
+        # 0 disables eviction (engines stay warm at ~250 MB each). Bad or
+        # negative values fall back to 900.
+        if idle_evict_seconds is None:
+            try:
+                idle_evict_seconds = int(os.environ.get("PHONON_IDLE_EVICT_SECONDS") or 900)
+            except ValueError:
+                idle_evict_seconds = 900
+        self.idle_evict_seconds = idle_evict_seconds if isinstance(idle_evict_seconds, int) and idle_evict_seconds >= 0 else 900
+        self._last_used = {}  # ctor-key -> monotonic time of last synth hit
+        # LRU resident-engine cap: RSS is per-engine runtime (~426 MB for
+        # one q8 engine), not weight size, so unbounded ctor keys grow
+        # the daemon without bound. PHONON_MAX_ENGINES (daemon env) sets
+        # it; default 2. An evicted engine reloads on next use (~1 s).
+        if max_engines is None:
+            try:
+                max_engines = int(os.environ.get("PHONON_MAX_ENGINES") or 2)
+            except ValueError:
+                max_engines = 2
+        self.max_engines = max(1, max_engines)
+        self.engines = OrderedDict()  # ctor-key (conditions excluded) -> ptts.TTS, LRU-first
+        # One render lock per engine key: set_conditions is engine-global
+        # and ptts is not re-entrant, so same-engine renders serialize
+        # while different engines render in parallel. Guard creates
+        # lock entries atomically; entries are never removed.
+        self._locks = {}
+        self._locks_guard = threading.Lock()
+        self._threads_lock = threading.Lock()  # daemon-wide thread policy, set once
         # Daemon-wide thread policy, captured from the first render's
         # request (0 = native default). Set once, before any engine loads.
         self._threads = 0
         self._threads_set = False
 
+    @staticmethod
+    def _key(ctor):
+        return json.dumps({k: v for k, v in ctor.items() if k != "conditions"}, sort_keys=True)
+
+    def _lock_for(self, key):
+        with self._locks_guard:
+            lock = self._locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._locks[key] = lock
+            return lock
+
     def _engine(self, ctor):
-        key = json.dumps({k: v for k, v in ctor.items() if k != "conditions"}, sort_keys=True)
-        if key not in self.engines:
-            import ptts
-            work = dict(ctor)  # never mutate caller's ctor: conditions must survive for set_conditions
-            model = work.pop("model")
-            work.pop("conditions", None)
-            tts = ptts.TTS(model, **work)
-            if os.environ.get("PHONON_TRACE"):
-                print(f"engine {id(tts)}", file=sys.stderr, flush=True)
+        # Callers hold this engine's per-engine lock (synth). Eviction
+        # below takes the evicted engine's own lock, so close() never
+        # runs mid-render on it; a busy LRU candidate is skipped and
+        # the cap is exceeded temporarily rather than closing live.
+        key = self._key(ctor)
+        if key in self.engines:
+            with self._locks_guard:
+                if key in self.engines:  # recheck: an evictor may have popped it
+                    self.engines.move_to_end(key)  # reuse hit: now most-recently-used
+                    self._last_used[key] = time.monotonic()
+                    return self.engines[key]
+        import ptts
+        work = dict(ctor)  # never mutate caller's ctor: conditions must survive for set_conditions
+        model = work.pop("model")
+        work.pop("conditions", None)
+        tts = ptts.TTS(model, **work)
+        if os.environ.get("PHONON_TRACE"):
+            print(f"engine {id(tts)}", file=sys.stderr, flush=True)
+        with self._locks_guard:
             self.engines[key] = tts
+            self._last_used[key] = time.monotonic()
+        self._evict(key)
         return self.engines[key]
+
+    @staticmethod
+    def _close(engine):
+        close = getattr(engine, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass  # eviction must not fail the render that triggered it
+
+    def _pop_locked(self, cand):
+        with self._locks_guard:
+            engine = self.engines.pop(cand, None)
+            self._last_used.pop(cand, None)
+        return engine
+
+    def _evict_idle(self, current_key, now=None):
+        """Lazy evict-all: if the most recent synth hit is older than
+        idle_evict_seconds, drop every resident engine. Called before
+        rendering, under the current engine's lock (so current_key is
+        closed under its held lock); other engines are closed only if
+        their lock is free — a mid-render engine is never closed. 0
+        disables. Returns True if anything was evicted."""
+        if self.idle_evict_seconds <= 0 or not self.engines:
+            return False
+        now = time.monotonic() if now is None else now
+        with self._locks_guard:
+            stamps = [self._last_used[k] for k in self.engines if k in self._last_used]
+            keys = list(self.engines)
+        if not stamps or now - max(stamps) <= self.idle_evict_seconds:
+            return False
+        evicted = False
+        for cand in keys:
+            if cand == current_key:
+                engine = self._pop_locked(cand)
+            else:
+                lock = self._lock_for(cand)
+                if not lock.acquire(blocking=False):
+                    continue  # mid-render: leave it; next idle synth retries
+                try:
+                    engine = self._pop_locked(cand)
+                finally:
+                    lock.release()
+            if engine is not None:
+                self._close(engine)
+                evicted = True
+                if os.environ.get("PHONON_TRACE"):
+                    print(f"idle evict {cand}", file=sys.stderr, flush=True)
+        return evicted
+
+    def _evict(self, keep_key):
+        """Evict LRU engines over the cap, each under its own per-engine
+        lock. A candidate whose lock is held (mid-render) is skipped:
+        the cap is exceeded temporarily rather than closing a live engine."""
+        while True:
+            with self._locks_guard:
+                if len(self.engines) <= self.max_engines:
+                    return
+                candidates = [k for k in self.engines if k != keep_key]
+            evicted = None
+            for cand in candidates:
+                lock = self._lock_for(cand)
+                if lock.acquire(blocking=False):
+                    try:
+                        with self._locks_guard:
+                            evicted = self.engines.pop(cand, None)
+                            self._last_used.pop(cand, None)
+                        if evicted is not None:
+                            self._close(evicted)
+                    finally:
+                        lock.release()
+                    if evicted is not None:
+                        break
+            if evicted is None:
+                return  # every candidate busy; retry on the next insert
 
     def handle(self, op, payload):
         """-> ("json", dict) | ("wav", bytes) | ("pcm", bytes)"""
@@ -157,21 +287,35 @@ class Worker:
             voice, is_blend, forward = _resolve(payload["voice"], payload.get("voice_catalog") or None, payload.get("cwd"))
             return "json", {"voice": voice, "is_blend": is_blend, "forward": forward}
         if op == "synth":
-            with self.lock:
-                voice, is_blend, forward = _resolve(payload["voice"], payload.get("voice_catalog") or None, payload.get("cwd"))
-                ctor = dict(payload["ctor"])
-                kwargs = dict(payload["kwargs"])
-                if forward and "voice_catalog" not in ctor:
-                    ctor["voice_catalog"] = forward
+            voice, is_blend, forward = _resolve(payload["voice"], payload.get("voice_catalog") or None, payload.get("cwd"))
+            ctor = dict(payload["ctor"])
+            kwargs = dict(payload["kwargs"])
+            if forward and "voice_catalog" not in ctor:
+                ctor["voice_catalog"] = forward
+            # Per-engine lock: renders on different engines proceed in
+            # parallel; same-engine renders serialize (set_conditions
+            # is engine-global). The key excludes conditions, so two
+            # requests differing only in conditions share one lock.
+            with self._lock_for(self._key(ctor)):
+                if "idle_evict_seconds" in payload:
+                    try:
+                        v = int(payload["idle_evict_seconds"])
+                        if v >= 0:
+                            self.idle_evict_seconds = v
+                    except (TypeError, ValueError):
+                        pass  # keep current window on a bad payload value
+                self._evict_idle(self._key(ctor))  # lazy evict-all before rendering
                 # Daemon-wide thread policy only: ptts/xn builds the native
                 # pool once at first model load, so per-request threads
                 # only change the reported preference, not the pool.
                 # Set it once, before any engine loads; requests that omit
-                # threads use the daemon default (native, 0).
-                if not self._threads_set:
-                    self._threads = payload.get("threads") or 0
-                    ptts.set_num_threads(self._threads)
-                    self._threads_set = True
+                # threads use the daemon default (native, 0). Guarded so
+                # two first-renders on different engines cannot race it.
+                with self._threads_lock:
+                    if not self._threads_set:
+                        self._threads = payload.get("threads") or 0
+                        ptts.set_num_threads(self._threads)
+                        self._threads_set = True
                 tts = self._engine(ctor)
                 if "conditions" in ctor:
                     tts.set_conditions(ctor["conditions"])

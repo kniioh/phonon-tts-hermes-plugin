@@ -569,6 +569,118 @@ def test_engine_ctor_does_not_mutate_conditions(monkeypatch):
     assert ctor["conditions"] == {"duration_delta": -0.333}
     assert "conditions" not in seen
 
+def _fake_ptts(monkeypatch, built):
+    import sys, types
+    class FakeTTS:
+        def __init__(self, model, **kw): built.append(model); self.model = model
+        def set_conditions(self, c): pass
+        def synth(self, text, **kw):
+            import numpy as np; return np.zeros(10, dtype=np.float32)
+        def close(self): built.append(("close", self.model))
+    m = types.ModuleType("ptts"); m.TTS = FakeTTS; m.set_num_threads = lambda n: None
+    monkeypatch.setitem(sys.modules, "ptts", m)
+    return FakeTTS
+
+def test_engine_lru_cap_third_ctor_evicts_least_recent(monkeypatch):
+    import phonon_server
+    built = []
+    _fake_ptts(monkeypatch, built)
+    w = phonon_server.Worker(max_engines=2)
+    a, b, c = w._engine({"model": "a"}), w._engine({"model": "b"}), w._engine({"model": "c"})
+    assert len(w.engines) == 2 and a not in w.engines.values() and b in w.engines.values() and c in w.engines.values()
+    assert ("close", "a") in built  # evicted engine closed, not just dropped
+
+def test_engine_reuse_hit_refreshes_lru_and_skips_rebuild(monkeypatch):
+    import phonon_server
+    built = []
+    _fake_ptts(monkeypatch, built)
+    w = phonon_server.Worker(max_engines=2)
+    a = w._engine({"model": "a", "conditions": {"x": 1}})
+    w._engine({"model": "b"})
+    assert w._engine({"model": "a", "conditions": {"x": 2}}) is a  # conditions excluded from key
+    w._engine({"model": "c"})  # b is LRU now, a survived
+    assert a in w.engines.values() and len(w.engines) == 2
+    assert built.count("a") == 1  # reuse hit did not rebuild
+
+def test_engine_max_from_env_and_bad_value_defaults_2(monkeypatch):
+    import phonon_server
+    monkeypatch.setenv("PHONON_MAX_ENGINES", "3"); assert phonon_server.Worker().max_engines == 3
+    monkeypatch.setenv("PHONON_MAX_ENGINES", "bogus"); assert phonon_server.Worker().max_engines == 2
+    monkeypatch.delenv("PHONON_MAX_ENGINES"); assert phonon_server.Worker().max_engines == 2
+
+def test_engine_eviction_under_render_lock_via_synth(monkeypatch):
+    import phonon_server
+    built = []
+    _fake_ptts(monkeypatch, built)
+    monkeypatch.setattr(phonon_server, "_resolve", lambda voice, cat, cwd=None: (voice, False, None))
+    w = phonon_server.Worker(max_engines=2)
+    for model in ("a", "b", "c"):
+        kind, body = w.handle("synth", {"text": "Hi", "ctor": {"model": model}, "kwargs": {}, "voice": "default"})
+        assert kind == "wav" and len(body) > 44
+    assert len(w.engines) == 2 and ("close", "a") in built  # eviction ran inside handle's per-engine lock
+    for lock in w._locks.values():  # every per-engine lock released after renders
+        assert lock.acquire(blocking=False)
+        lock.release()
+
+def _concurrent_ptts(monkeypatch, barrier, overlap):
+    import sys, types, threading
+    class FakeTTS:
+        def __init__(self, model, **kw): self.model = model
+        def set_conditions(self, c): pass
+        def synth(self, text, **kw):
+            import numpy as np
+            if barrier is not None:
+                barrier.wait(timeout=5)  # both engines must be inside synth together
+                overlap.append(self.model)
+            return np.zeros(10, dtype=np.float32)
+        def close(self): pass
+    m = types.ModuleType("ptts"); m.TTS = FakeTTS; m.set_num_threads = lambda n: None
+    monkeypatch.setitem(sys.modules, "ptts", m)
+
+def test_different_ctors_render_concurrently(monkeypatch):
+    import threading
+    import phonon_server
+    barrier, overlap = threading.Barrier(2), []
+    _concurrent_ptts(monkeypatch, barrier, overlap)
+    monkeypatch.setattr(phonon_server, "_resolve", lambda voice, cat, cwd=None: (voice, False, None))
+    w = phonon_server.Worker(max_engines=4)
+    results, errors = [], []
+    def run(model):
+        try:
+            results.append(w.handle("synth", {"text": "Hi", "ctor": {"model": model}, "kwargs": {}, "voice": "default"}))
+        except Exception as exc:
+            errors.append(exc)
+    ts = [threading.Thread(target=run, args=(m,)) for m in ("a", "b")]
+    [t.start() for t in ts]; [t.join(timeout=10) for t in ts]
+    assert not errors and all(kind == "wav" for kind, _ in results)
+    assert sorted(overlap) == ["a", "b"]  # barrier only passes if both synth overlapped
+    assert w._lock_for(w._key({"model": "a"})) is not w._lock_for(w._key({"model": "b"}))
+
+def test_same_ctor_serializes(monkeypatch):
+    import threading
+    import phonon_server
+    state, events = {"inside": 0, "max": 0}, []
+    class FakeTTS:
+        def __init__(self, model, **kw): pass
+        def set_conditions(self, c): events.append(("cond", c))
+        def synth(self, text, **kw):
+            import numpy as np, time
+            state["inside"] += 1; state["max"] = max(state["max"], state["inside"])
+            time.sleep(0.05); state["inside"] -= 1
+            return np.zeros(10, dtype=np.float32)
+        def close(self): pass
+    import sys, types
+    m = types.ModuleType("ptts"); m.TTS = FakeTTS; m.set_num_threads = lambda n: None
+    monkeypatch.setitem(sys.modules, "ptts", m)
+    monkeypatch.setattr(phonon_server, "_resolve", lambda voice, cat, cwd=None: (voice, False, None))
+    w = phonon_server.Worker()
+    def run(cond):
+        w.handle("synth", {"text": "Hi", "ctor": {"model": "a", "conditions": cond}, "kwargs": {}, "voice": "default"})
+    ts = [threading.Thread(target=run, args=({"n": i},)) for i in range(4)]
+    [t.start() for t in ts]; [t.join(timeout=10) for t in ts]
+    assert state["max"] == 1  # never two same-engine renders at once
+    assert len(w._locks) == 1  # conditions excluded from the lock key
+
 def test_weighted_single_voice_normalized_in_synth(monkeypatch, tmp_path):
     import sys, types, numpy as np
     import phonon_server
@@ -823,3 +935,61 @@ def test_uninstall_absence_line_near_miss_keeps_descriptor(monkeypatch, tmp_path
     with pytest.raises(RuntimeError):
         svc.uninstall(cfg, purge=False, run=run)
     assert cfg.plist_path.exists()
+
+# ---- idle eviction -------------------------------------------------------------------------------
+def _synth(w, model, **extra):
+    return w.handle("synth", {"text": "Hi", "ctor": {"model": model}, "kwargs": {}, "voice": "default", **extra})
+
+def _idle_worker(monkeypatch, built, seconds):
+    import time as _t
+    import phonon_server
+    _fake_ptts(monkeypatch, built)
+    monkeypatch.setattr(phonon_server, "_resolve", lambda voice, cat, cwd=None: (voice, False, None))
+    w = phonon_server.Worker(max_engines=4, idle_evict_seconds=seconds)
+    _synth(w, "a"); _synth(w, "b")
+    for k in list(w._last_used):  # age every engine past the window
+        w._last_used[k] = _t.monotonic() - seconds - 1
+    return w
+
+def test_idle_eviction_fires_after_window_and_reloads(monkeypatch):
+    built = []
+    w = _idle_worker(monkeypatch, built, 10)
+    kind, _ = _synth(w, "a")
+    assert kind == "wav"
+    assert ("close", "a") in built and ("close", "b") in built  # evict-all, not just LRU
+    assert len(w.engines) == 1 and built.count("a") == 2 and built.count("b") == 1  # fresh load of a only
+
+def test_idle_eviction_zero_disables(monkeypatch):
+    built = []
+    w = _idle_worker(monkeypatch, built, 0)
+    _synth(w, "a")
+    assert len(w.engines) == 2 and built.count("a") == 1 and ("close", "a") not in built
+
+def test_idle_eviction_includes_mru_engine(monkeypatch):
+    built = []
+    w = _idle_worker(monkeypatch, built, 10)  # b is MRU (synth'd last)
+    _synth(w, "b")
+    assert ("close", "b") in built and built.count("b") == 2  # MRU evicted too, then rebuilt
+
+def test_idle_eviction_skips_engine_mid_render(monkeypatch):
+    built = []
+    w = _idle_worker(monkeypatch, built, 10)
+    lock_b = w._lock_for(w._key({"model": "b"})); lock_b.acquire()  # b mid-render
+    try:
+        _synth(w, "a")
+    finally:
+        lock_b.release()
+    assert ("close", "b") not in built and len(w.engines) == 2  # b untouched; a rebuilt
+
+def test_idle_evict_seconds_env_default_and_bad(monkeypatch):
+    import phonon_server
+    monkeypatch.setenv("PHONON_IDLE_EVICT_SECONDS", "5"); assert phonon_server.Worker().idle_evict_seconds == 5
+    monkeypatch.setenv("PHONON_IDLE_EVICT_SECONDS", "bogus"); assert phonon_server.Worker().idle_evict_seconds == 900
+    monkeypatch.setenv("PHONON_IDLE_EVICT_SECONDS", "0"); assert phonon_server.Worker().idle_evict_seconds == 0
+    monkeypatch.delenv("PHONON_IDLE_EVICT_SECONDS"); assert phonon_server.Worker().idle_evict_seconds == 900
+
+def test_idle_evict_seconds_payload_forwarding(monkeypatch):
+    built = []
+    w = _idle_worker(monkeypatch, built, 900)
+    _synth(w, "a", idle_evict_seconds=10)  # payload tightens window; engines already aged 901s
+    assert w.idle_evict_seconds == 10 and ("close", "b") in built
