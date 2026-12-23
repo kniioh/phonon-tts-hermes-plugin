@@ -240,7 +240,9 @@ def resolve_catalog(voice_catalog: str | None = None, *,
         sha = resolve_rev(repo, rev)
         return Catalog(roots=[_hf_root(repo, sha)], repo=repo, sha=sha)
     path = Path(raw).expanduser()
-    return Catalog(roots=[path] if _jsonl_files(path) else [])
+    if not _jsonl_files(path):
+        raise BlendError(f"local voice catalog {raw!r} has no .jsonl file")
+    return Catalog(roots=[path])
 
 
 def _catalog_spec(voice_catalog: str | None):

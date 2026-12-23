@@ -258,7 +258,8 @@ def test_catalog_roots_for_local_and_hf(monkeypatch, tmp_path):
     assert catalog_roots_for(None) == [sentinel]
     (tmp_path / "voices.jsonl").write_text("{}\n")
     assert catalog_roots_for(str(tmp_path)) == [tmp_path]
-    assert catalog_roots_for(str(tmp_path / "missing")) == []
+    with pytest.raises(Exception, match="no .jsonl"):
+        catalog_roots_for(str(tmp_path / "missing"))
 
 
 def test_parse_voice_string():
@@ -544,3 +545,71 @@ def test_failed_pin_is_fatal_for_synthesis(monkeypatch, tmp_path):
     with pytest.raises(pp.PhononError, match="owner/repo"):
         prov.synthesize("Hi", str(tmp_path / "o.wav"), voice="default")
     assert calls == []  # TTS never constructed with floating @main
+
+
+def _fake_engine(monkeypatch, seen=None):
+    import sys, types
+    class FakeEngine:
+        def __init__(self, model, **kw):
+            if seen is not None: seen.update(kw)
+        def set_conditions(self, c): pass
+        def add_voice(self, *a, **k): pass
+        def synth(self, text, **k):
+            import numpy as np; return np.full(2400, 0.1, dtype=np.float32)
+    fake = types.ModuleType("ptts"); fake.TTS = FakeEngine; fake.set_num_threads = lambda n: None
+    fake.DEFAULT_VOICE_CATALOG = "hf://gradium/phonon-voices@48cc4f312168a83651a71485b58640f09ad4bc36"
+    monkeypatch.setitem(sys.modules, "ptts", fake)
+    return fake
+
+def _local_cat(tmp_path, rows):
+    import numpy as np
+    from safetensors.numpy import save_file
+    d = tmp_path / "cat"; (d / "voices").mkdir(parents=True)
+    for name, target in rows:
+        if target is not None:
+            save_file({"speaker_wavs": np.zeros((1, 512, 125), dtype=np.float32)}, str(target))
+    return d
+
+def test_local_single_voice_symlink_and_missing_child_rejected_end_to_end(monkeypatch, tmp_path):
+    import numpy as np
+    from safetensors.numpy import save_file
+    outside = tmp_path / "outside.safetensors"
+    save_file({"speaker_wavs": np.zeros((1, 512, 125), dtype=np.float32)}, str(outside))
+    d = _local_cat(tmp_path, [("good", None)])
+    (d / "voices" / "link.safetensors").symlink_to(outside)
+    (d / "voices.jsonl").write_text(
+        '{"name": "Link", "voice_id": "l1", "filename": "voices/link.safetensors"}\n'
+        '{"name": "Ghost", "voice_id": "g1", "filename": "voices/ghost.safetensors"}\n')
+    fake = _fake_engine(monkeypatch)
+    counts = {"catalog": 0}
+    def cv(**kw): counts["catalog"] += 1; return [{"name": "Link", "voice_id": "l1"}]
+    fake.catalog_voices = cv
+    for voice in ("Link", "Ghost"):
+        prov = make_provider(voice_catalog=str(d), checkpoint="31m-en")
+        with pytest.raises(pp.PhononError, match=voice):
+            prov.synthesize("Hi", str(tmp_path / f"{voice}.wav"), voice=voice)
+    assert counts["catalog"] == 0  # strict local validation, no native list_voices
+
+def test_explicit_nonexistent_local_jsonl_is_fatal(monkeypatch, tmp_path):
+    _fake_engine(monkeypatch)
+    prov = make_provider(voice_catalog=str(tmp_path / "nope.jsonl"), checkpoint="31m-en")
+    with pytest.raises(pp.PhononError, match="no .jsonl"):
+        prov.synthesize("Hi", str(tmp_path / "o.wav"), voice="default")
+
+def test_direct_only_blend_zero_catalog_and_list_calls(monkeypatch, tmp_path):
+    import numpy as np
+    from safetensors.numpy import save_file
+    a, b = tmp_path / "a.safetensors", tmp_path / "b.safetensors"
+    for p in (a, b):
+        save_file({"speaker_wavs": np.zeros((1, 512, 125), dtype=np.float32)}, str(p))
+    counts = {"catalog": 0, "hub": 0}
+    fake = _fake_engine(monkeypatch)
+    fake.catalog_voices = lambda **kw: counts.__setitem__("catalog", counts["catalog"] + 1) or []
+    monkeypatch.setattr("huggingface_hub.hf_hub_download",
+                        lambda *a, **k: counts.__setitem__("hub", counts["hub"] + 1) or (_ for _ in ()).throw(AssertionError("Hub")))
+    monkeypatch.setattr("huggingface_hub.HfApi.repo_info",
+                        lambda self, repo, revision=None: counts.__setitem__("hub", counts["hub"] + 1) or (_ for _ in ()).throw(AssertionError("Hub")))
+    prov = make_provider(voice_catalog="hf://owner/repo@main", checkpoint="31m-en")
+    out = prov.synthesize("Hi", str(tmp_path / "o.wav"), voice=f"{a}:0.5+{b}:0.5")
+    assert Path(out).stat().st_size > 44
+    assert counts == {"catalog": 0, "hub": 0}

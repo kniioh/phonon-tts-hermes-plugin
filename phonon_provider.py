@@ -190,12 +190,19 @@ class PhononTTSProvider(TTSProvider):
                 except BlendError as exc:
                     raise PhononError(str(exc)) from None
             chosen = str(entries[0]["voice"])
-        if catalog is not None and catalog.repo:
-            if (chosen != DEFAULT_VOICE and not chosen.endswith(_VOICE_PATHISH)
-                    and "/" not in chosen and chosen not in catalog.manifest):
-                raise PhononError(f"unknown Phonon voice {chosen!r}: not in pinned "
-                                  f"catalog {catalog.pinned} and not the checkpoint's "
-                                  f"'{DEFAULT_VOICE}' voice")
+        if chosen.endswith(".safetensors") and Path(chosen).is_file():
+            return chosen  # direct path: no catalog/Hub lookup
+        if catalog is not None:
+            if catalog.repo:
+                if (chosen != DEFAULT_VOICE and not chosen.endswith(_VOICE_PATHISH)
+                        and "/" not in chosen and chosen not in catalog.manifest):
+                    raise PhononError(f"unknown Phonon voice {chosen!r}: not in pinned "
+                                      f"catalog {catalog.pinned} and not the checkpoint's "
+                                      f"'{DEFAULT_VOICE}' voice")
+            elif (chosen != DEFAULT_VOICE and not chosen.endswith(_VOICE_PATHISH)
+                    and "/" not in chosen and chosen not in catalog.index):
+                raise PhononError(f"unknown Phonon voice {chosen!r}: not in local "
+                                  f"catalog {catalog.forward!r} (missing or escaping child)")
             return chosen
         catalog_entries = self.list_voices()
         if (catalog_entries and chosen != DEFAULT_VOICE and not chosen.endswith(_VOICE_PATHISH)
@@ -234,7 +241,8 @@ class PhononTTSProvider(TTSProvider):
         direct_only = bool(entries) and len(entries) > 1 and all(
             str(e["voice"]).endswith(".safetensors") and Path(str(e["voice"])).is_file()
             for e in entries)
-        cat = self._catalog() if self._voice_catalog() and not direct_only else None
+        single_named = (entries is None or len(entries) == 1) and not _voice_pathish(raw) and raw != DEFAULT_VOICE
+        cat = self._catalog() if not direct_only and (self._voice_catalog() or single_named) else None
         if "+" not in raw and ":" not in raw:
             return self._voice(raw, catalog=cat), False, cat
         if entries is None:
