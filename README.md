@@ -14,14 +14,15 @@ Same sentence through three defaults, measured on this machine
 
 | Provider | Default | Render | Local? | Notes |
 |---|---|---|---|---|
-| Edge (Hermes-native) | `en-US-AriaNeural`, MP3 | 54 KB | No — Microsoft cloud | The default provider name, but `edge-tts` is an optional extra, not in a base install. |
+| KittenTTS (Hermes-native, local) | `kitten-tts-nano-0.8-int8`, voice `Jasper`, 24 kHz WAV | 7.7 s, 370 KB | Yes | The local built-in on Python 3.14 (NeuTTS is gated to < 3.14). `clean_text` tidies numbers, but times/phones are read as written. |
 | Kokoro | `af_heart`, 24 kHz WAV | 8.2 s, 394 KB | Yes | No rewrites: "3:30 pm" and "0800 555 1234" are read as written. |
 | Phonon (this plugin) | `31m-en` / `default`, 24 kHz WAV, rewrites `all` | 9.3 s, 445 KB | Yes | Rewrites read the time and phone number aloud. |
 
 Phonon is the only one of the three that is both local and rewrites
-numbers/times/phones. Edge is the fastest to set up (one optional
-extra), but it is a cloud call; Kokoro is local but speaks the text
-verbatim.
+numbers/times/phones. KittenTTS and Kokoro are both local, but
+neither rewrites the text first. (The default provider name is
+Edge — `en-US-AriaNeural`, Microsoft cloud — but `edge-tts` is an
+optional extra, not in a base install.)
 
 ## Install
 
