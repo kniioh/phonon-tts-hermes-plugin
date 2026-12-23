@@ -37,12 +37,21 @@ class BlendError(RuntimeError):
 _HEX_REV = re.compile(r"^[0-9a-f]{40}$")
 
 
-def _confined(parent: Path, filename: str) -> Path | None:
-    """``filename`` resolved under ``parent``; None if absolute or escaping it."""
+def _confined(parent: Path, filename: str, *, strict: bool = False) -> Path | None:
+    """``filename`` under ``parent``; None if absolute or escaping it.
+
+    ``strict`` (local catalogs): resolve symlinks and require the *real*
+    target inside the real parent. Non-strict (Hub snapshots): lexical only,
+    because snapshot entries are symlinks into ``blobs/`` managed by the Hub.
+    """
     if not filename or Path(filename).is_absolute():
         return None
-    # Absolute only: snapshot entries are symlinks into blobs/, so resolve()
-    # would falsely escape. Lexical confinement is what matters here.
+    if strict:
+        base = parent.resolve()
+        dest = (base / filename).resolve()
+        if os.path.commonpath([dest, base]) != str(base):
+            return None
+        return dest
     dest = Path(os.path.normpath(parent.absolute() / filename))
     if os.path.commonpath([dest, parent.absolute()]) != str(parent.absolute()):
         return None
@@ -58,7 +67,7 @@ def _jsonl_files(root: Path) -> list[Path]:
     return []
 
 
-def _entries(jsonl: Path) -> list[tuple[dict, Path]]:
+def _entries(jsonl: Path, *, strict: bool = False) -> list[tuple[dict, Path]]:
     text = jsonl.read_text()
     # Real catalog is a stream of pretty-printed JSON objects despite the
     # .jsonl name; parse consecutive values with raw_decode.
@@ -77,17 +86,17 @@ def _entries(jsonl: Path) -> list[tuple[dict, Path]]:
     for entry in raw:
         if not isinstance(entry, dict):
             continue
-        dest = _confined(jsonl.parent, entry.get("filename", ""))
+        dest = _confined(jsonl.parent, entry.get("filename", ""), strict=strict)
         if dest is not None:
             out.append((entry, dest))
     return out
 
 
-def _catalog_index(root: Path) -> dict[str, Path]:
+def _catalog_index(root: Path, *, strict: bool = False) -> dict[str, Path]:
     """Map name and voice_id -> .safetensors path for every JSONL under ``root``."""
     index: dict[str, Path] = {}
     for jsonl in _jsonl_files(root):
-        for entry, dest in _entries(jsonl):
+        for entry, dest in _entries(jsonl, strict=strict):
             if dest.is_file():
                 for key in (entry.get("name"), entry.get("voice_id")):
                     if key:
@@ -101,22 +110,45 @@ def _parse_hf(raw: str) -> tuple[str, str | None]:
 
 
 def resolve_rev(repo: str, rev: str | None) -> str:
-    """Immutable commit sha for ``rev`` (hex passes through; branch/tag resolved)."""
+    """Immutable commit sha for ``rev`` (hex passes through; branch/tag/None resolved).
+
+    Cache-aware: a ``local_files_only`` Hub download of ``voices.jsonl`` at
+    ``rev`` first — a cached snapshot yields its ``snapshots/<sha>/`` identity
+    with no network call. Only then ``HfApi.repo_info`` (network) for the
+    immutable ``sha_id``. ``rev=None`` uses the Hub default branch.
+    """
     if rev and _HEX_REV.match(rev):
         return rev
+    from huggingface_hub import hf_hub_download
+    try:
+        cached = Path(hf_hub_download(repo_id=repo, filename="voices.jsonl",
+                                      revision=rev, local_files_only=True))
+        parts = cached.parts
+        if "snapshots" in parts:
+            sha = parts[parts.index("snapshots") + 1]
+            if _HEX_REV.match(sha):
+                return sha
+    except Exception:
+        pass
     from huggingface_hub import HfApi
-
-    refs = HfApi().list_repo_refs(repo)
-    for ref in (*refs.branches, *refs.tags):
-        if ref.name == rev:
-            return ref.commit_id
-    raise BlendError(f"unknown revision {rev!r} for {repo!r}")
+    try:
+        info = HfApi().repo_info(repo, revision=rev)
+    except Exception as exc:
+        raise BlendError(f"cannot resolve revision {rev!r} for {repo!r} "
+                         f"(offline or missing?): {exc}") from exc
+    sha = getattr(info, "sha_id", None) or getattr(info, "sha", None)
+    if not sha or not _HEX_REV.match(str(sha)):
+        raise BlendError(f"unknown revision {rev!r} for {repo!r}")
+    return str(sha)
 
 
 def _hf_download(repo: str, rev: str, filename: str) -> Path:
     from huggingface_hub import hf_hub_download
-
-    return Path(hf_hub_download(repo_id=repo, filename=filename, revision=rev))
+    try:
+        return Path(hf_hub_download(repo_id=repo, filename=filename, revision=rev))
+    except Exception as exc:
+        raise BlendError(f"cannot download {filename!r} from {repo!r}@{rev} "
+                         f"(offline or missing?): {exc}") from exc
 
 
 def _hf_root(repo: str, rev: str) -> Path:
@@ -124,29 +156,53 @@ def _hf_root(repo: str, rev: str) -> Path:
     return _hf_download(repo, rev, "voices.jsonl").parent
 
 
+def _catalog_spec(voice_catalog: str | None):
+    """(roots, hf_repo, hf_sha) — HF metadata resolved exactly once here.
+
+    Local paths: ``(roots, None, None)`` and never touch the Hub. ``None`` /
+    empty: the ptts pinned default (already a hex sha, so resolution is
+    network-free). The returned sha is the single immutable identity used
+    for every component download in the request.
+    """
+    raw = (voice_catalog or "").strip()
+    if not raw:
+        import ptts
+        raw = ptts.DEFAULT_VOICE_CATALOG
+    if raw.startswith("hf://"):
+        repo, rev = _parse_hf(raw)
+        sha = resolve_rev(repo, rev)
+        return [_hf_root(repo, sha)], repo, sha
+    path = Path(raw).expanduser()
+    return ([path] if _jsonl_files(path) else []), None, None
+
+
 def default_catalog_roots() -> list[Path]:
     """Default catalog root from ``ptts.DEFAULT_VOICE_CATALOG`` (pinned repo@rev)."""
-    import ptts
-
-    repo, rev = _parse_hf(ptts.DEFAULT_VOICE_CATALOG)
-    return [_hf_root(repo, resolve_rev(repo, rev))]
+    roots, _, _ = _catalog_spec(None)
+    return roots
 
 
 def catalog_roots_for(voice_catalog: str | None) -> list[Path]:
     """Catalog roots for ``voice_catalog``; ``None``/empty = ptts pinned default."""
-    raw = (voice_catalog or "").strip()
-    if not raw:
+    if not (voice_catalog or "").strip():
         return default_catalog_roots()
+    roots, _, _ = _catalog_spec(voice_catalog)
+    return roots
+
+
+def effective_voice_catalog(voice_catalog: str | None) -> str | None:
+    """Pinned ``hf://repo@sha`` for HF catalogs (same identity for synthesis);
+    local/empty values pass through unchanged."""
+    raw = (voice_catalog or "").strip()
     if raw.startswith("hf://"):
         repo, rev = _parse_hf(raw)
-        return [_hf_root(repo, resolve_rev(repo, rev))]
-    path = Path(raw).expanduser()
-    return [path] if _jsonl_files(path) else []
+        return f"hf://{repo}@{resolve_rev(repo, rev)}"
+    return raw or None
 
 
 def _download_embedding(root: Path, entry: dict, repo: str, rev: str) -> Path:
     """Fetch one missing embedding via ``hf_hub_download`` (Hub cache owns the write)."""
-    dest = _confined(root, entry.get("filename", ""))
+    dest = _confined(root, entry.get("filename", ""), strict=True)
     if dest is None:
         raise BlendError(f"blend voice {entry.get('name')!r} has escaping filename")
     return _hf_download(repo, rev, entry["filename"])
@@ -156,35 +212,31 @@ def resolve_voice(voice: str, *, catalog_roots: Iterable[Path] | None = None,
                   voice_catalog: str | None = None) -> Path:
     """Resolve a blend entry's voice to a .safetensors path (path, name, or id).
 
-    Downloads a missing embedding from the selected catalog's HF repo when the
-    entry is listed in a JSONL but its file is not yet cached. Roots default
-    to the ptts pinned default catalog (``voice_catalog``) or the explicit
-    ``catalog_roots``.
+    HF catalogs: metadata (``voices.jsonl``) and any missing embedding are
+    fetched at one immutable sha resolved once. Local catalogs (explicit
+    ``catalog_roots`` or a local ``voice_catalog``) never fall back to the
+    Hub: a listed-but-missing file fails with no Hub call.
     """
     if voice.endswith(".safetensors") and Path(voice).is_file():
         return Path(voice)
     if catalog_roots is not None:
-        roots = list(catalog_roots)
-    elif voice_catalog:
-        roots = catalog_roots_for(voice_catalog)
+        roots, hf_repo, hf_sha = list(catalog_roots), None, None
     else:
-        roots = default_catalog_roots()
+        roots, hf_repo, hf_sha = _catalog_spec(voice_catalog)
+    is_local = hf_repo is None
     for root in roots:
-        path = _catalog_index(root).get(voice)
+        path = _catalog_index(root, strict=is_local).get(voice)
         if path:
             return path
-    if voice_catalog and voice_catalog.startswith("hf://"):
-        repo, rev = _parse_hf(voice_catalog)
-    else:
-        import ptts
-        repo, rev = _parse_hf(ptts.DEFAULT_VOICE_CATALOG)
-    if repo:
-        rev = resolve_rev(repo, rev)
+    if hf_repo and hf_sha:
         for root in roots:
             for jsonl in _jsonl_files(root):
                 for entry, dest in _entries(jsonl):
                     if voice in (entry.get("name"), entry.get("voice_id")) and not dest.is_file():
-                        return _download_embedding(root, entry, repo, rev)
+                        return _download_embedding(root, entry, hf_repo, hf_sha)
+    if is_local:
+        raise BlendError(f"blend voice {voice!r} not found in local catalog "
+                         f"(no Hub fallback for local catalogs)")
     raise BlendError(f"blend voice {voice!r} not found: not a .safetensors path and "
                      f"not in any phonon-voices catalog (voices.jsonl)")
 

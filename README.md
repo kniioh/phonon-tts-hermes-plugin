@@ -9,7 +9,7 @@ numbers, times, dates and phone numbers aloud, per-profile model/voice/seed sett
 1. Install the Python API into the Hermes venv (no CLI binary needed):
 
    ```bash
-   uv pip install --python ~/.hermes/hermes-agent/.venv/bin/python -r requirements.txt   # ptts 0.10.0 + numpy + safetensors
+   uv pip install --python ~/.hermes/hermes-agent/.venv/bin/python -r requirements.txt   # ptts 0.10.0 + numpy + safetensors + huggingface_hub
    ```
 
 2. Put this directory at `~/.hermes/plugins/phonon-tts/` (survives `hermes update`; no git
@@ -35,7 +35,12 @@ numbers, times, dates and phone numbers aloud, per-profile model/voice/seed sett
    ```
 
    Model weights (31M, ~100 MB) download automatically into the shared Hugging Face cache on
-   first use; the first render pays that, later ones load in ~1–2 s.
+   first use; the first render pays that, later ones load in ~1–2 s. Voice-catalog
+   metadata (`voices.jsonl`) and any missing voice embeddings download the same
+   way, at one immutable catalog revision resolved once per request (HF
+   branch/tag/empty revision → pinned commit sha), so a moving branch cannot
+   mix metadata and embeddings from different revisions. Local catalogs
+   (JSONL/folder) never fall back to the Hub.
 
 ## Voices
 
@@ -70,7 +75,7 @@ cosmetic: the same sentence renders byte-differently with `all` vs `default` vs 
 | `rewrites` | `all` | `TTS(rewrites=…)` | See **Rewrites**. |
 | `speed` | `1.0` | `set_conditions({duration_delta: …})` | Persistent speed multiplier; see **Speed**. Per-call `tts.speed` wins. |
 | `temperature` | `0.3` | `synth(temperature=…)` | |
-| `seed` | `0` (= off) | `synth(seed=…)` | Non-zero pins the sampler: same text + settings ⇒ byte-identical WAV. |
+| `seed` | `0` (= off) | `synth(seed=…)` | Non-zero pins the sampler: same text + settings ⇒ same duration and PCM within ≤1 LSB observed (not guaranteed byte-identical). |
 | `cfg_coef` | `0` (= off) | `synth(cfg_coef=…)` | Only sent when non-zero. ptts 0.10.0 rejects CFG≠1.0 for precomputed-embedding voices (checkpoint `default` + catalog voices): it needs the voice's source audio, so set this only with cloned voices. |
 | `quant` | `q8` | `TTS(quant=…)` | `q8` matches the `model.q8.gguf` shipped in the gradium repos (`q4k` also ships). CPU-only and pins CPU — still faster than Metal at these model sizes (RTF ≈ 0.03 warm). Set `none` for standard weights on GPU. |
 | `lang` | `""` (auto) | `TTS(lang=…)` | ptts requires a language: explicit wins, else derived from the checkpoint name (`phonon-40m-fr` → `fr`, otherwise `en`). `none` = raw tokenizer text (disables rewrites). |
@@ -98,8 +103,7 @@ Phonon has no speed parameter. The persistent settings `speed` (default `1.0`) m
 `duration_delta` conditioner as `delta = clamp(1/speed − 1, −0.5, +2.0)`; per-call `tts.speed`
 still wins over the settings value. Measured on ptts 0.10.0: the sign is right
 (faster → shorter) but the conditioner is **soft and saturating** — a `speed: 2.0` reply came out
-≈20 % shorter (3.28 s → 2.64 s), not half. Treat it as a nudge, not a clock; `speed: 1.0` sends
-no flag at all.
+≈20 % shorter (3.28 s → 2.64 s), not half. Treat it as a nudge, not a clock; `speed: 1.0` sends no flag at all; on a cached engine it calls `set_conditions({})`, clearing any prior duration_delta conditioning.
 
 ## Voice blends
 
@@ -112,16 +116,19 @@ voice: "Brooklyn"                # single voice, unchanged
 ```
 
 Blends weighted-average the `speaker_wavs` `[1, 512, 125]` F32 tensors from the
-`phonon-voices` catalog cache (entries resolve by catalog **name or voice_id**, or a
-`.safetensors` path), write a cached `.safetensors` under
-`~/.cache/hermes/phonon-blends/` keyed by a hash of voices+weights, and register
+effective catalog (the `voice_catalog` setting, or the ptts-pinned default —
+resolved once, at an immutable sha for HF catalogs) (entries resolve by
+catalog **name or voice_id**, or a `.safetensors` path), write a cached
+`.safetensors` under `~/.cache/hermes/phonon-blends/` keyed by a content hash
+of the resolved files' bytes + normalized weights (not voice names), and register
 it with `TTS.add_voice("blend-<hash>", path)` (the stem of the cached file, unique per blend). CFG caveat: a blend is a precomputed
 embedding, so `cfg_coef` ≠ 1.0 is dropped for blends (same as catalog voices).
 
 ## Engine notes (ptts 0.10.0)
 
-* One cached `ptts.TTS(model, lang=…, rewrites=…, quant=…, device=…)` instance
-  per (model, lang, rewrites, quant, device); each chunk calls
+* One cached `ptts.TTS(model, lang=…, rewrites=…, quant=…, device=…, voice_catalog=…)` instance
+  per (model, lang, rewrites, quant, device, voice_catalog) — a single current
+  engine is retained and replaced when the key changes; each chunk calls
   `synth(text, voice=…, temperature=…, seed=…, cfg_coef=…)` and the float32
   waveform is written as a 24 kHz mono int16 WAV; per the Hermes provider
   contract the plugin returns the `.wav` path and Hermes converts for MP3/Opus.
@@ -133,7 +140,7 @@ embedding, so `cfg_coef` ≠ 1.0 is dropped for blends (same as catalog voices).
 Unit tests mock `ptts.TTS` (no live model, no network):
 
 ```bash
-cd ~/.hermes/plugins/phonon-tts && uv run --with pytest --with numpy --with ptts --with safetensors python -m pytest tests/
+cd ~/.hermes/plugins/phonon-tts && uv run --with pytest --with numpy --with ptts --with safetensors --with huggingface_hub python -m pytest tests/   # or: python -m pytest tests/ in a venv with requirements.txt installed
 ```
 
 Tests: settings resolution/precedence, rewrites forwarding, voice resolution, model aliases,

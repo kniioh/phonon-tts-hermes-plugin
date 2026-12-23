@@ -21,7 +21,7 @@ config_schema:
     type: str
     default: default
     label: Voice
-    description: "Voice as a string: a single voice (`Brooklyn`, `default`, a catalog voice id, or a path to a .safetensors voice / ~10 s audio file to clone), or a blend of name:weight pairs joined by +: `Brooklyn:0.7+Zoey:0.3` (weights normalize to 1; a bare name means weight 1.0, so `Brooklyn+Zoey` = 50/50). Blends are cached by hash of voices+weights and are precomputed embeddings, so cfg_coef stays 1.0-only. `ptts --list-voices` lists the catalog. tts.voice, when set, wins."
+    description: "Voice as a string: a single voice (`Brooklyn`, `default`, a catalog voice id, or a path to a .safetensors voice / ~10 s audio file to clone), or a blend of name:weight pairs joined by +: `Brooklyn:0.7+Zoey:0.3` (weights normalize to 1; a bare name means weight 1.0, so `Brooklyn+Zoey` = 50/50). Blends are cached by content hash of resolved file bytes + weights and are precomputed embeddings, so cfg_coef stays 1.0-only. `ptts.catalog_voices()` lists the catalog. tts.voice, when set, wins."
   rewrites:
     type: str
     default: all
@@ -31,7 +31,7 @@ config_schema:
     type: float
     default: 1.0
     label: Speed
-    description: "Persistent speed multiplier. Phonon has no speed parameter; maps to the ptts duration_delta conditioner delta = clamp(1/speed - 1, -0.5, +2.0) (soft/saturating). Per-call tts.speed wins. 1.0 sends no flag."
+    description: "Persistent speed multiplier. Phonon has no speed parameter; maps to the ptts duration_delta conditioner delta = clamp(1/speed - 1, -0.5, +2.0) (soft/saturating). Per-call tts.speed wins. 1.0 clears conditioning via set_conditions({}) on a cached engine."
   temperature:
     type: float
     default: 0.3
@@ -41,7 +41,7 @@ config_schema:
     type: int
     default: 0
     label: Seed
-    description: "Fixed sampling seed for reproducible renders (0 = let ptts use its own default seed). Same text + seed + settings = byte-identical WAV."
+    description: "Fixed sampling seed for reproducible renders (0 = let ptts use its own default seed). Same text + seed + settings = same duration, PCM within ≤1 LSB observed (not guaranteed byte-identical)."
   cfg_coef:
     type: float
     default: 0
@@ -66,12 +66,12 @@ config_schema:
     type: str
     default: ""
     label: Voice catalog
-    description: "Catalog ptts looks --voice up in when the checkpoint has no voice of that name: hf://owner/name[@revision] or a local JSONL/folder. Empty = ptts' pinned default catalog (165 voices). Applies to synthesis and to the voice picker."
+    description: "Catalog ptts looks the voice up in when the checkpoint has no voice of that name: hf://owner/name[@revision] or a local JSONL/folder. Empty = ptts' pinned default catalog (165 voices). Applies to synthesis and to the voice picker."
   device:
     type: str
     default: ""
     label: Device
-    description: "auto, cpu, metal, cuda, vulkan. Empty = ptts default (auto; --quant pins to cpu)."
+    description: "auto, cpu, metal, cuda, vulkan. Empty = ptts default (auto; quant pins to cpu)."
   voice_compatible:
     type: bool
     default: false

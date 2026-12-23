@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from agent.tts_provider import TTSProvider
-from .blend import BlendError, blend_voices, catalog_roots_for
+from .blend import BlendError, blend_voices, effective_voice_catalog
 
 Setting = Callable[[str, Any], Any]
 logger = logging.getLogger(__name__)
@@ -213,7 +213,7 @@ class PhononTTSProvider(TTSProvider):
         return value if value > 0 else None
 
     def _resolve_voice(self, voice: Optional[str] = None) -> tuple[str, bool]:
-        """Voice string -> (``-v`` argument, is_blend). A single entry is a plain
+        """Voice string -> (synth ``voice`` kwarg, is_blend). A single entry is a plain
         voice; 2+ entries blend into a cached .safetensors (still precomputed,
         so CFG stays 1.0-only — see _cfg_coef)."""
         raw = (voice or self._setting("voice", None) or DEFAULT_VOICE).strip()
@@ -223,8 +223,7 @@ class PhononTTSProvider(TTSProvider):
         if len(entries) == 1:
             return self._voice(entries[0]["voice"]), False
         try:
-            return str(blend_voices(entries, catalog_roots=catalog_roots_for(self._voice_catalog()),
-                                    voice_catalog=self._voice_catalog())), True
+            return str(blend_voices(entries, voice_catalog=self._voice_catalog())), True
         except BlendError as exc:
             raise PhononError(str(exc)) from None
 
@@ -278,7 +277,11 @@ class PhononTTSProvider(TTSProvider):
         entries: list[dict[str, Any]] = []
         try:
             import ptts
-            kwargs = {"catalog": key or ptts.DEFAULT_VOICE_CATALOG}
+            try:
+                pinned = effective_voice_catalog(key) if key else None
+            except Exception:
+                pinned = None
+            kwargs = {"catalog": pinned or key or ptts.DEFAULT_VOICE_CATALOG}
             try:
                 raw = ptts.catalog_voices(**kwargs)
             except TypeError:
@@ -324,7 +327,11 @@ class PhononTTSProvider(TTSProvider):
         if self._device():
             ctor["device"] = self._device()
         if self._voice_catalog():
-            ctor["voice_catalog"] = self._voice_catalog()
+            # Pin HF catalogs to one immutable sha for this render.
+            try:
+                ctor["voice_catalog"] = effective_voice_catalog(self._voice_catalog()) or self._voice_catalog()
+            except Exception:
+                ctor["voice_catalog"] = self._voice_catalog()
         kwargs: dict[str, Any] = {"voice": self._voice(voice),
                                   "temperature": self._temperature()}
         if self._seed() is not None:
@@ -415,6 +422,9 @@ class PhononTTSProvider(TTSProvider):
             finally:
                 with self._warm_lock:
                     self._warming = False
-        self._warm_lock = threading.Lock()
-
-        threading.Thread(target=_prime, name="phonon-warm", daemon=True).start()
+        try:
+            threading.Thread(target=_prime, name="phonon-warm", daemon=True).start()
+        except Exception:
+            with self._warm_lock:
+                self._warming = False
+            raise
