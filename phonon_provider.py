@@ -163,6 +163,7 @@ class PhononTTSProvider(TTSProvider):
         self._lock = threading.RLock()
         self._worker = None
         self._worker_lock = threading.Lock()
+        self._resolve_cache: dict = {}
         self._warming = False
         self._warm_lock = threading.Lock()
 
@@ -283,8 +284,13 @@ class PhononTTSProvider(TTSProvider):
         return self._sidecar_resolve(raw)
 
     def _sidecar_resolve(self, raw: str):
+        key = (raw, self._voice_catalog())
+        if key in self._resolve_cache:
+            return self._resolve_cache[key]
         result = self._run_sidecar("resolve", {"voice": raw, "voice_catalog": self._voice_catalog()})
-        return result["voice"], bool(result["is_blend"]), result.get("forward")
+        resolved = (result["voice"], bool(result["is_blend"]), result.get("forward"))
+        self._resolve_cache[key] = resolved
+        return resolved
 
     def _retire_worker(self) -> None:
         """Kill + reap the current worker (unusable: broken framing/EOF)."""
@@ -332,6 +338,13 @@ class PhononTTSProvider(TTSProvider):
                         threading.Thread(target=_drain, name="phonon-stderr", daemon=True).start()
                     self._worker.stdin.write(json.dumps({"op": op, "payload": payload}) + "\n")
                     self._worker.stdin.flush()
+                    import select
+                    try:
+                        ready, _, _ = select.select([self._worker.stdout], [], [], 60)
+                        if not ready:
+                            raise PhononError(f"sidecar {op} timed out after 60 s")
+                    except (OSError, ValueError):
+                        pass  # non-selectable stream (test doubles): plain readline
                     line = self._worker.stdout.readline()
                     if not line:  # broken worker: retry once below
                         raise PhononError("\n".join(stderr_tail[-5:]).strip() or f"sidecar {op} failed")
