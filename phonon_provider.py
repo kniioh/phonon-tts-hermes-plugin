@@ -224,7 +224,7 @@ class PhononTTSProvider(TTSProvider):
                 and chosen not in {e["voice_id"] for e in catalog}):
             raise PhononError(f"unknown Phonon voice {chosen!r}: not a catalog voice name or id "
                               f"({len(catalog)} in the catalog) and not the checkpoint's "
-                              f"'{DEFAULT_VOICE}' voice; `ptts --list-voices` lists them")
+                              f"'{DEFAULT_VOICE}' voice; `ptts.catalog_voices()` lists them")
         # Path-like or checkpoint-bundled names pass through; ptts validates at run time.
         return chosen
 
@@ -372,8 +372,12 @@ class PhononTTSProvider(TTSProvider):
         """Cached ptts.TTS keyed by constructor kwargs (model load is the slow part)."""
         key = tuple(sorted((k, str(v)) for k, v in ctor.items() if k != "conditions"))
         if getattr(self, "_tts_cache_key", None) == key and getattr(self, "_tts_obj", None) is not None:
+            if ctor.get("conditions"):
+                self._tts_obj.set_conditions(ctor["conditions"])
             return self._tts_obj
         import ptts
+        if self._threads():
+            ptts.set_num_threads(self._threads())
         conditions = ctor.pop("conditions", None)
         model = ctor.pop("model")
         tts = ptts.TTS(model, **ctor)

@@ -8,10 +8,10 @@ numbers, times, dates and phone numbers aloud, per-profile model/voice/seed sett
 
 ## Install
 
-1. Install the Python API (no CLI binary needed):
+1. Install the Python API into the Hermes venv (no CLI binary needed):
 
    ```bash
-   pip install ptts   # verified against ptts 0.10.0
+   uv pip install --python ~/.hermes/hermes-agent/.venv/bin/python ptts   # verified against ptts 0.10.0
    ```
 
 2. Put this directory at `~/.hermes/plugins/phonon-tts/` (survives `hermes update`; no git
@@ -50,7 +50,7 @@ silently falling back:
 
 ```
 unknown Phonon voice 'Nobody999': not a catalog voice name or id (165 in the catalog) and
-not the checkpoint's 'default' voice; `ptts --list-voices` lists them
+not the checkpoint's 'default' voice; `ptts.catalog_voices()` lists them
 ```
 
 ## Rewrites
@@ -76,8 +76,8 @@ cosmetic: the same sentence renders byte-differently with `all` vs `default` vs 
 | `cfg_coef` | `0` (= off) | `synth(cfg_coef=…)` | Only sent when non-zero. ptts 0.10.0 rejects CFG≠1.0 for precomputed-embedding voices (checkpoint `default` + catalog voices): it needs the voice's source audio, so set this only with cloned voices. |
 | `quant` | `q8` | `TTS(quant=…)` | `q8` matches the `model.q8.gguf` shipped in the gradium repos (`q4k` also ships). CPU-only and pins CPU — still faster than Metal at these model sizes (RTF ≈ 0.03 warm). Set `none` for standard weights on GPU. |
 | `lang` | `""` (auto) | `TTS(lang=…)` | ptts requires a language: explicit wins, else derived from the checkpoint name (`phonon-40m-fr` → `fr`, otherwise `en`). `none` = raw tokenizer text (disables rewrites). |
-| `threads` | `0` (= ptts default) | — (API default) | |
-| `voice_catalog` | `""` (ptts default) | `TTS(voice_catalog=…)` | `hf://owner/name[@rev]` or local JSONL/folder; also used by `--list-voices`. |
+| `threads` | `0` (= ptts default) | `ptts.set_num_threads(…)` | Only sent when non-zero. |
+| `voice_catalog` | `""` (ptts default) | `TTS(voice_catalog=…)` | `hf://owner/name[@rev]` or local JSONL/folder. |
 | `device` | `""` (= auto) | `TTS(device=…)` | |
 | `voice_compatible` | `false` | — | Opt-in: gateway converts renders to Opus for Telegram-style voice bubbles. |
 
@@ -114,7 +114,8 @@ voice: "Brooklyn"                # single voice, unchanged
 ```
 
 Blends weighted-average the `speaker_wavs` `[1, 512, 125]` F32 tensors from the
-`phonon-voices` catalog cache, write a cached `.safetensors` under
+`phonon-voices` catalog cache (entries resolve by catalog **name or voice_id**, or a
+`.safetensors` path), write a cached `.safetensors` under
 `~/.cache/hermes/phonon-blends/` keyed by a hash of voices+weights, and register
 it with `TTS.add_voice("blend", path)`. CFG caveat: a blend is a precomputed
 embedding, so `cfg_coef` ≠ 1.0 is dropped for blends (same as catalog voices).
@@ -134,7 +135,7 @@ embedding, so `cfg_coef` ≠ 1.0 is dropped for blends (same as catalog voices).
 Unit tests mock `ptts.TTS` (no live model, no network):
 
 ```bash
-cd ~/.hermes/plugins/phonon-tts && uv run --with pytest python -m pytest tests/
+cd ~/.hermes/plugins/phonon-tts && uv run --with pytest --with numpy --with ptts --with safetensors python -m pytest tests/
 ```
 
 19 tests: settings resolution/precedence, rewrites forwarding, voice resolution, model aliases,
