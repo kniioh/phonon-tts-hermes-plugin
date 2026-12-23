@@ -760,28 +760,41 @@ def test_voice_catalog_relative_local_absolutized(monkeypatch, tmp_path):
     assert prov._voice_catalog() == str(tmp_path / "voices")
     assert make_provider(voice_catalog="hf://owner/repo@main")._voice_catalog() == "hf://owner/repo@main"
 
-def test_uninstall_failed_stop_keeps_descriptor(monkeypatch, tmp_path):
+def _darwin_cfg(monkeypatch, tmp_path):
     import subprocess as sp
     from phonon_tts import phonon_service as svc
     monkeypatch.setattr(svc, "_linux", lambda: False)
+    monkeypatch.setattr(svc, "_sleep", lambda _: None)
+    return svc, sp.CompletedProcess
+
+def test_uninstall_failed_stop_keeps_descriptor(monkeypatch, tmp_path):
+    svc, CP = _darwin_cfg(monkeypatch, tmp_path)
     cfg = svc.ServiceConfig(port=8771, service_dir=tmp_path / "svc", descriptor_dir=tmp_path / "desc")
     cfg.plist_path.parent.mkdir(parents=True, exist_ok=True)
     cfg.plist_path.write_text("x")
-    def run(cmd, **kw):
-        # bootout fails, print still shows job loaded
-        return sp.CompletedProcess(cmd, 1 if cmd[1] == "bootout" else 0, stdout=b"", stderr=b"")
+    def run(cmd, **kw):  # bootout ok, print still shows the job loaded
+        return CP(cmd, 0, stdout=b"active count = 1", stderr=b"")
     with pytest.raises(RuntimeError):
-        svc.uninstall(cfg, purge=True, run=run)
+        svc.uninstall(cfg, purge=False, run=run)
     assert cfg.plist_path.exists()  # descriptor survives failed stop
 
-def test_uninstall_already_absent_succeeds(monkeypatch, tmp_path):
-    import subprocess as sp
-    from phonon_tts import phonon_service as svc
-    monkeypatch.setattr(svc, "_linux", lambda: False)
+def test_uninstall_absent_via_print_text_succeeds(monkeypatch, tmp_path):
+    svc, CP = _darwin_cfg(monkeypatch, tmp_path)
     cfg = svc.ServiceConfig(port=8771, service_dir=tmp_path / "svc", descriptor_dir=tmp_path / "desc")
     cfg.plist_path.parent.mkdir(parents=True, exist_ok=True)
     cfg.plist_path.write_text("x")
-    def run(cmd, **kw):  # bootout fails, print confirms absent
-        return sp.CompletedProcess(cmd, 1, stdout=b"", stderr=b"")
+    def run(cmd, **kw):  # launchctl rc is 0 even for a missing job; text says so
+        return CP(cmd, 0, stdout=b'Bad request.\nCould not find service "x" in domain', stderr=b"")
     svc.uninstall(cfg, purge=False, run=run)
     assert not cfg.plist_path.exists()
+
+def test_uninstall_print_permission_error_keeps_descriptor(monkeypatch, tmp_path):
+    svc, CP = _darwin_cfg(monkeypatch, tmp_path)
+    cfg = svc.ServiceConfig(port=8771, service_dir=tmp_path / "svc", descriptor_dir=tmp_path / "desc")
+    cfg.plist_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg.plist_path.write_text("x")
+    def run(cmd, **kw):  # print errors for a reason other than absence
+        return CP(cmd, 1, stdout=b"", stderr=b"Permission denied")
+    with pytest.raises(RuntimeError):
+        svc.uninstall(cfg, purge=False, run=run)
+    assert cfg.plist_path.exists()

@@ -291,12 +291,15 @@ def _wait_absent_linux(cfg, run, attempts=10) -> bool:
 
 
 def _wait_absent_darwin(cfg, run, attempts=10) -> bool:
-    """bootout is async: poll `print` until the job is positively absent
-    (rc != 0) AND the probe is a clean not-loaded result. Only rc != 0
-    counts, so a permission error still fails closed."""
+    """bootout is async: poll `print` until the job is positively absent.
+    launchctl returns rc 0 even when the job is missing ("Bad request /
+    Could not find service"), so absence must be read from the output —
+    a permission or other error never counts as absence."""
     target = f"{_domain()}/{cfg.label}"
     for _ in range(attempts):
-        if run(["launchctl", "print", target], check=False, capture_output=True).returncode != 0:
+        r = run(["launchctl", "print", target], check=False, capture_output=True)
+        text = (r.stdout + r.stderr).decode(errors="replace")
+        if "Could not find service" in text:
             return True
         _sleep(0.3)
     return False
