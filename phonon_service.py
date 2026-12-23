@@ -130,8 +130,15 @@ def _server_args(cfg: ServiceConfig) -> list[str]:
 
 def _server_env(cfg: ServiceConfig) -> dict[str, str]:
     # No HF_HUB_OFFLINE: checkpoint weights download on first render.
-    return {"HF_HOME": str(cfg.hf_home), "PYTHONNOUSERSITE": "1",
-            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+    # Forward HF_TOKEN (gated checkpoints) and HF_HOME overrides from the
+    # installing shell, else huggingface_hub in the daemon reads no
+    # credential store and gated models fail with an un-actionable error.
+    env = {"HF_HOME": str(cfg.hf_home), "PYTHONNOUSERSITE": "1",
+           "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+    for key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+        if os.environ.get(key):
+            env[key] = os.environ[key]
+    return env
 
 
 def render_plist(cfg: ServiceConfig) -> str:
@@ -273,16 +280,26 @@ def restart(cfg: ServiceConfig, run: Runner = subprocess.run) -> None:
 
 
 def uninstall(cfg: ServiceConfig, purge: bool = False, run: Runner = subprocess.run) -> None:
+    stopped = False
     if _linux():
-        run(["systemctl", "--user", "disable", "--now", cfg.unit_name], check=False, capture_output=True)
+        stopped = run(["systemctl", "--user", "disable", "--now", cfg.unit_name], check=False, capture_output=True).returncode == 0
         cfg.unit_path.unlink(missing_ok=True)
         run(["systemctl", "--user", "daemon-reload"], check=False, capture_output=True)
     else:
-        run(["launchctl", "bootout", f"{_domain()}/{cfg.label}"], check=False, capture_output=True)
+        stopped = run(["launchctl", "bootout", f"{_domain()}/{cfg.label}"], check=False, capture_output=True).returncode == 0
         if cfg.plist_path.exists():
             cfg.plist_path.unlink()
-    if purge and cfg.service_dir.exists():
-        shutil.rmtree(cfg.service_dir)
+    if purge:
+        if not stopped:
+            raise RuntimeError(
+                f"daemon stop failed for {cfg.label}; refusing to purge {cfg.service_dir} "
+                "(a live daemon may still be writing there)")
+        # Only purge the service dir this plugin owns — never a path that
+        # escaped the expected layout (e.g. a user-set service_dir typo).
+        if cfg.service_dir.resolve() != DEFAULT_SERVICE_DIR.resolve():
+            raise RuntimeError(f"refusing to purge unexpected service_dir {cfg.service_dir}")
+        if cfg.service_dir.exists():
+            shutil.rmtree(cfg.service_dir)
 
 
 def health(cfg: ServiceConfig, timeout: float = 2.0) -> Optional[dict]:

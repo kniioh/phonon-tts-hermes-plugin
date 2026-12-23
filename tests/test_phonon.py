@@ -580,7 +580,7 @@ def test_weighted_single_voice_normalized_in_synth(monkeypatch, tmp_path):
     m = types.ModuleType("ptts"); m.TTS = FakeTTS; m.set_num_threads = lambda n: None
     monkeypatch.setitem(sys.modules, "ptts", m)
     # Stub _resolve to exercise handle's kwargs assignment for a weighted single.
-    monkeypatch.setattr(sidecar, "_resolve", lambda voice, cat: ("Zoey", False, None))
+    monkeypatch.setattr(sidecar, "_resolve", lambda voice, cat, cwd=None: ("Zoey", False, None))
     kind, body = sidecar.Worker().handle("synth", {"text": "Hi",
         "ctor": {"model": "m", "conditions": {"duration_delta": -0.333}},
         "kwargs": {"voice": "Zoey:1"}, "voice": "Zoey:1", "is_blend": False})

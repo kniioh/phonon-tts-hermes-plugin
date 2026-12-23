@@ -6,8 +6,8 @@ numbers, times, dates and phone numbers aloud, per-profile model/voice/seed sett
 
 ## Install
 
-Per target `HERMES_HOME` (the sidecar venv lives at `$HERMES_HOME/phonon-venv`,
-so each profile home needs its own install):
+The daemon is a single always-on service (one venv, one engine cache),
+shared by every profile — install it once, not per profile:
 
 1. Put this directory at `~/.hermes/plugins/phonon-tts/` (survives `hermes update`; no git
    repo required). For a named profile, link it into that profile's home:
@@ -22,11 +22,13 @@ so each profile home needs its own install):
    hermes plugins enable phonon-tts
    ```
 
-3. Build the external sidecar venv (ptts 0.10.0 + numpy + safetensors + huggingface_hub
-   in `~/.hermes/phonon-venv`; nothing is imported inside the Hermes process):
+3. Build the daemon environment and start the service (ptts 0.10.0 +
+   numpy + safetensors + huggingface_hub in the service venv; nothing
+   is imported inside the Hermes process):
 
    ```bash
    hermes phonon install
+   hermes phonon status
    ```
 
 4. Opt in, per profile (`~/.hermes/profiles/<profile>/config.yaml`, or `~/.hermes/config.yaml`
@@ -136,22 +138,23 @@ embedding, so `cfg_coef` ≠ 1.0 is dropped for blends (same as catalog voices).
 
 ## Engine notes (ptts 0.10.0)
 
-* A long-lived sidecar worker (`sidecar.py --worker`) holds one cached
-  `ptts.TTS(model, lang=…, rewrites=…, quant=…, device=…, voice_catalog=…)` instance
-  per (model, lang, rewrites, quant, device, voice_catalog) — the same engine
-  is reused across renders, including the 1.5×→1.0×→0.5×→1.0× speed sequence
-  (only `set_conditions` changes per render). Each chunk calls
-  `synth(text, voice=…, temperature=…, seed=…, cfg_coef=…)` and the float32
-  waveform is written as a 24 kHz mono int16 WAV; per the Hermes provider
-  contract the plugin returns the `.wav` path and Hermes converts for MP3/Opus.
-* `is_available()` and `hermes phonon status` import-check ptts, numpy,
-  safetensors and huggingface_hub in the venv Python — a partial venv reports
-  not-ready (non-zero) — no model load, no network, picker-safe.
-* Streaming (`streams_pcm`) is not opted into in v1: per-sentence synthesis covers it.
+* The daemon (`phonon_server.py`, HTTP loopback on 8771) holds one cached
+  `ptts.TTS(model, lang=…, rewrites=…, quant=…, device=…, voice_catalog=…)`
+  instance per (model, lang, rewrites, quant, device, voice_catalog) —
+  the same engine is reused across renders, including the 1.5×→1.0×→0.5×→1.0×
+  speed sequence (only `set_conditions` changes per render). Each chunk
+  calls `synth(text, voice=…, temperature=…, seed=…, cfg_coef=…)` and
+  returns a 24 kHz mono int16 WAV; per the Hermes provider contract the
+  plugin returns the `.wav` path and Hermes converts for MP3/Opus.
+* `is_available()` is a daemon health check (no model load, no network,
+  picker-safe); `hermes phonon status` reports the launchd/systemd unit
+  plus daemon health.
+* Streaming (`streams_pcm`) is opted in: one HTTP request per sentence
+  returns raw PCM.
 
 ## Tests
 
-Unit tests mock the sidecar (no live model, no network):
+Unit tests mock the daemon (no live model, no network):
 
 ```bash
 cd ~/.hermes/plugins/phonon-tts && uv run --with-requirements requirements.txt --with pytest python -m pytest tests/

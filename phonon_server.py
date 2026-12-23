@@ -53,28 +53,39 @@ def parse_voice_string(value):
     return entries
 
 
-def _is_direct(entry):
-    return str(entry["voice"]).endswith(".safetensors") and Path(str(entry["voice"])).is_file()
+def _is_direct(entry, cwd=None):
+    """Direct .safetensors file? Relative paths resolve against the
+    caller's cwd (forwarded in the request), not the daemon's."""
+    p = Path(str(entry["voice"]))
+    if not p.is_absolute() and cwd:
+        p = Path(cwd) / p
+    return str(entry["voice"]).endswith(".safetensors") and p.is_file()
 
 
-def _resolve(voice, voice_catalog):
+def _resolve(voice, voice_catalog, cwd=None):
     """-> (voice_arg, is_blend, forward_catalog)
 
     The single effective catalog is ``voice_catalog`` (the provider's one
     setting, forwarded in every payload). It is validated before any work
     whenever it is explicit — even for ``default`` and single named voices.
-    Direct ``.safetensors`` paths never touch the catalog.
+    Direct ``.safetensors`` paths never touch the catalog. Relative paths
+    resolve against ``cwd`` (the caller's working directory), not the
+    daemon's, and are absolutized before returning so the daemon's later
+    file reads hit the same file.
     """
+    def _abs(v):
+        p = Path(v)
+        return str(p if p.is_absolute() else (Path(cwd) / p if cwd else p))
     if "+" in voice or ":" in voice:
         entries = parse_voice_string(voice)
         if len(entries) > 1:
-            if all(_is_direct(e) for e in entries):
-                return str(blend_voices(entries)), True, None
+            if all(_is_direct(e, cwd) for e in entries):
+                return str(blend_voices([{**e, "voice": _abs(e["voice"])} for e in entries])), True, None
             cat = resolve_catalog(voice_catalog)
             return str(blend_voices(entries, catalog=cat)), True, cat.forward
         voice = str(entries[0]["voice"])
-    if voice.endswith(".safetensors") and Path(voice).is_file():
-        return voice, False, None
+    if voice.endswith(".safetensors") and _is_direct({"voice": voice}, cwd):
+        return _abs(voice), False, None
     if voice_catalog:
         cat = resolve_catalog(voice_catalog)  # raises on missing/invalid explicit catalog
         if voice != "default" and not voice.endswith((".safetensors", ".wav", ".mp3", ".flac", ".ogg")) and "/" not in voice:
@@ -127,17 +138,19 @@ class Worker:
             return "json", {"entries": [{"id": v["name"], "display": v["name"], "language": v.get("language"),
                                          "voice_id": v.get("voice_id"), "description": v.get("description")} for v in raw]}
         if op == "resolve":
-            voice, is_blend, forward = _resolve(payload["voice"], payload.get("voice_catalog") or None)
+            voice, is_blend, forward = _resolve(payload["voice"], payload.get("voice_catalog") or None, payload.get("cwd"))
             return "json", {"voice": voice, "is_blend": is_blend, "forward": forward}
         if op == "synth":
             with self.lock:
-                voice, is_blend, forward = _resolve(payload["voice"], payload.get("voice_catalog") or None)
+                voice, is_blend, forward = _resolve(payload["voice"], payload.get("voice_catalog") or None, payload.get("cwd"))
                 ctor = dict(payload["ctor"])
                 kwargs = dict(payload["kwargs"])
                 if forward and "voice_catalog" not in ctor:
                     ctor["voice_catalog"] = forward
                 if payload.get("threads"):
                     ptts.set_num_threads(payload["threads"])
+                else:
+                    ptts.set_num_threads(0)  # reset: a prior profile's setting must not leak
                 tts = self._engine(ctor)
                 if "conditions" in ctor:
                     tts.set_conditions(ctor["conditions"])

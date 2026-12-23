@@ -222,7 +222,7 @@ class PhononTTSProvider(TTSProvider):
             return False
 
     def _daemon_resolve(self, raw: str) -> tuple:
-        result = self._request("POST", "/v1/resolve", {"voice": raw, "voice_catalog": self._voice_catalog()})
+        result = self._request("POST", "/v1/resolve", {"voice": raw, "voice_catalog": self._voice_catalog(), "cwd": str(Path.cwd())})
         return result["voice"], bool(result["is_blend"]), result.get("forward")
 
     def _daemon_voices(self, key: str) -> list[dict[str, Any]]:
@@ -325,6 +325,13 @@ class PhononTTSProvider(TTSProvider):
         # Generation check + publish are atomic under _lock, the same lock
         # release() bumps/clears under, so a publication completing after
         # release() is dropped.
+        # The key must include the resolved identity inputs: the raw string
+        # alone double-reads — a relative .safetensors path resolved once
+        # against one cwd would be reused for another cwd. Absolute-path
+        # resolution is cwd-independent, so cache only absolute forms.
+        p = Path(raw)
+        if not p.is_absolute() and (p.suffix.lower() in (".safetensors", ".wav", ".mp3", ".flac", ".ogg") or "/" in raw):
+            return self._daemon_resolve(raw)  # uncached: resolution depends on cwd
         catalog = self._voice_catalog()
         key = (raw, catalog)
         with self._lock:
@@ -513,7 +520,7 @@ class PhononTTSProvider(TTSProvider):
         return {"text": text, "voice": raw_voice if is_blend else resolved_voice,
                 "ctor": ctor, "kwargs": kwargs, "is_blend": is_blend,
                 "voice_catalog": catalog_value, "threads": self._threads(),
-                "response_format": response_format}
+                "response_format": response_format, "cwd": str(Path.cwd())}
 
     def release(self) -> None:
         """Last lease released: clear both catalog caches (daemon engines stay warm).
