@@ -20,64 +20,64 @@ config_schema:
     type: str
     default: 31m-en
     label: Checkpoint (model)
-    description: "Which model to use: a short name (31m-en, 40m-en, 40m-fr, 40m-de, 40m-es, 40m-pt, 40m-multilingual), an hf://owner/name[@revision] repo, or a local folder. 40m-multilingual is gated (CC BY-NC): accept its terms on huggingface.co and run `hf auth login`. tts.model, when set, wins. Named checkpoint because Hermes plugin settings reserve the key name model."
+    description: "Which model speaks. Default: 31m-en. Options: short names (31m-en, 40m-en, 40m-fr, 40m-de, 40m-es, 40m-pt, 40m-multilingual), an hf://owner/name[@revision] repo, or a local folder. 40m-multilingual is gated (CC BY-NC): accept its terms on huggingface.co and run `hf auth login`. tts.model, when set, wins. Named checkpoint because Hermes plugin settings reserve the key name model."
   voice:
     type: str
     default: default
     label: Voice
-    description: "The voice to speak in: a name (`Brooklyn`), `default`, a catalog voice id, or a path to a .safetensors voice / ~10 s audio file to clone. Or blend voices: `Brooklyn:0.7+Zoey:0.3` (weights add up to 1; plain names like `Brooklyn+Zoey` = 50/50). Blends are cached by the voice files + weights, so cfg_coef stays 1.0-only for them. `ptts.catalog_voices()` lists the catalog. tts.voice, when set, wins."
+    description: "The voice to speak in. Default: default (the checkpoint's own voice). Options: a catalog name (`Brooklyn`), a catalog voice id, a path to a .safetensors voice or ~10 s audio file to clone, or a blend like `Brooklyn:0.7+Zoey:0.3` (weights add up to 1; plain names like `Brooklyn+Zoey` = 50/50). Blends are cached by the voice files + weights, so cfg_coef stays 1.0-only for them. `ptts.catalog_voices()` lists the catalog. tts.voice, when set, wins."
   rewrites:
     type: str
     default: all
     label: Word rewrites
-    description: "How text is tidied before speaking: `default` (numbers, currency, codes, emails, urls, abbreviations...), `all` (those plus phones, times, dates), `none` (exactly as written), or comma-separated rule names. `all` is the default so replies read '3:30 pm' and phone numbers aloud. No effect with lang: none."
+    description: "How text is tidied before speaking (numbers, currency, codes, emails, abbreviations...). Default: all (also reads phones, times, and dates aloud, e.g. '3:30 pm'). Options: all, default (tidies only the basic set), none (exactly as written), or comma-separated rule names. No effect with lang: none."
   speed:
     type: float
     default: 1.0
     label: Speed
-    description: "How fast to speak. Phonon has no speed knob, so this nudges the duration instead (soft and saturating — 2.0 is faster, not double). Per-reply tts.speed wins. 1.0 clears any earlier speed setting on the reused engine."
+    description: "How fast to speak. Default: 1.0 (normal). Options: any positive number — a nudge, not a clock (2.0 is faster, not double). Per-reply tts.speed wins. 1.0 clears any earlier speed setting on the reused engine."
   temperature:
     type: float
     default: 0.3
     label: Temperature
-    description: "How steady vs expressive. Lower = steadier, higher = more expressive."
+    description: "How steady vs expressive. Default: 0.3. Options: any number — lower = steadier, higher = more expressive."
   seed:
     type: int
     default: 0
     label: Seed
-    description: "A fixed seed makes renders repeatable (0 = let the model pick). Same text + seed + settings = same duration, sound within ≤1 LSB of identical (not guaranteed byte-identical)."
+    description: "A fixed seed makes renders repeatable. Default: 0 (the model picks). Options: any integer — same text + seed + settings = same duration, sound within ≤1 LSB of identical (not guaranteed byte-identical)."
   cfg_coef:
     type: float
     default: 0
     label: CFG coefficient
-    description: "Classifier-free guidance, only sent when non-zero (1.0 disables it). For catalog and `default` voices it needs the voice's source audio, so use it only with cloned voices."
+    description: "Classifier-free guidance. Default: 0 (off). Options: any number — only sent when non-zero (1.0 disables it). For catalog and `default` voices it needs the voice's source audio, so use it only with cloned voices."
   quant:
     type: str
     default: q8
     label: Quantization
-    description: "Which weight format to use: q8 (default) or q4k run on CPU, `none` uses the standard weights (for GPU). Setting q8/q4k pins inference to the CPU, which beats Metal on these small models."
+    description: "Which weight format to use. Default: q8. Options: q8, q4k (both run on CPU, which beats Metal on these small models), or none (standard weights, for GPU)."
   lang:
     type: str
     default: ""
     label: Language
-    description: "Which language the text is in (en, fr, de, es, pt, ...). Blank guesses from the model name (phonon-40m-fr -> French, otherwise English). `none` speaks the text exactly as written (and skips rewrites)."
+    description: "Which language the text is in. Default: blank (guesses from the model name — phonon-40m-fr -> French, otherwise English). Options: en, fr, de, es, pt, ... or none (speak the text exactly as written; skips rewrites)."
   threads:
     type: int
     default: 0
     label: CPU threads
-    description: "CPU threads for the model (0 = the model's default, one per logical core)."
+    description: "CPU threads for the model. Default: 0 (the model's default, one per logical core). Options: any positive integer."
   voice_catalog:
     type: str
     default: ""
     label: Voice catalog
-    description: "Where to look up voices: hf://owner/name[@revision] or a local JSONL/folder. Blank uses ptts' pinned default catalog (165 voices). Applies to speaking and to the voice picker."
+    description: "Where to look up voices. Default: blank (ptts' pinned default catalog, 165 voices). Options: hf://owner/name[@revision] or a local JSONL/folder. Applies to speaking and to the voice picker."
   device:
     type: str
     default: ""
     label: Device
-    description: "Where to run: auto, cpu, metal, cuda, vulkan. Blank = automatic (q8/q4k pin it to CPU)."
+    description: "Where to run. Default: blank (automatic; q8/q4k pin it to CPU). Options: auto, cpu, metal, cuda, vulkan."
   voice_compatible:
     type: bool
     default: false
     label: Voice-bubble delivery
-    description: "On: the gateway turns renders into voice bubbles (Telegram-style) instead of plain audio attachments."
+    description: "Whether the gateway turns renders into voice bubbles. Default: false (plain audio attachments). Options: true (voice bubbles, Telegram-style), false (plain audio)."
