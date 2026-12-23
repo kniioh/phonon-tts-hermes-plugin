@@ -68,11 +68,21 @@ class PhononError(RuntimeError):
 
 
 def venv_python() -> Path:
-    """Sidecar Python: $PHONON_PYTHON, else $HERMES_HOME/phonon-venv/bin/python."""
+    """Sidecar Python: $PHONON_PYTHON, else <hermes home>/phonon-venv/bin/python.
+
+    The home resolves through Hermes' contextvar override first
+    (``hermes_constants.get_hermes_home()``): the WebUI scopes a request
+    via that override only, leaving the HERMES_HOME env var at the
+    launch home. Env var / ~/.hermes are fallbacks for standalone use.
+    """
     override = os.environ.get("PHONON_PYTHON")
     if override:
         return Path(override).expanduser()
-    home = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes").expanduser()
+    try:
+        from hermes_constants import get_hermes_home
+        home = Path(get_hermes_home()).expanduser()
+    except Exception:
+        home = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes").expanduser()
     return home / "phonon-venv" / "bin" / "python"
 
 

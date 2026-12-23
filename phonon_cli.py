@@ -4,7 +4,13 @@ import os, shutil, subprocess
 from pathlib import Path
 
 def venv_dir() -> Path:
-    home = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes").expanduser()
+    # Contextvar override first (WebUI scopes via hermes_constants, not
+    # the env var); env var / ~/.hermes are standalone fallbacks.
+    try:
+        from hermes_constants import get_hermes_home
+        home = Path(get_hermes_home()).expanduser()
+    except Exception:
+        home = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes").expanduser()
     return home / "phonon-venv"
 
 def _uv() -> str:
