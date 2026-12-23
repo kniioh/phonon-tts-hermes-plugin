@@ -207,7 +207,7 @@ cosmetic: the same sentence renders byte-differently with `all` vs
 | `cfg_coef` | `0` (= off) | Only sent when non-zero. For catalog/default voices, ptts needs the voice's source audio, so use this only with cloned voices. |
 | `quant` | `q8` | Which weight format to use. `q8` (default) and `q4k` run on CPU; `none` uses the standard weights (for GPU). |
 | `lang` | `""` (auto) | Which language the text is in. Blank guesses from the model name (`phonon-40m-fr` → French, otherwise English). `none` = speak the text exactly as written (disables rewrites). |
-| `threads` | `0` (= default) | CPU threads for the model. |
+| `threads` | `4` | CPU threads for the model (daemon-wide, pinned on first render). `0` = native (one per logical core). |
 | `voice_catalog` | `""` (ptts default) | Where to look up voices: an `hf://owner/name[@rev]` catalog or a local JSONL/folder. Blank uses ptts' pinned default (165 voices). |
 | `device` | `""` (= auto) | Where to run: `auto`, `cpu`, `metal`, `cuda`, `vulkan`. Blank = automatic. |
 | `voice_compatible` | `false` | On: the gateway turns renders into voice bubbles (Telegram-style) instead of audio attachments. |
