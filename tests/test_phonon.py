@@ -840,3 +840,38 @@ def test_f2_forced_interleaving_list_voices_release(monkeypatch):
     prov.release()
     go.set(); t.join(5)
     assert result["r"] == [{"id": "a"}] and prov._voice_cache is None
+
+
+def test_run_sidecar_replaces_worker_from_other_interpreter(monkeypatch, tmp_path):
+    """A live worker spawned under one interpreter must not be reused under another."""
+    from pathlib import Path
+    prov = make_provider()
+    class FakeWorker:
+        def __init__(self, alive=True):
+            self._alive, self.terminated = alive, False
+            self.stdin = types.SimpleNamespace(write=lambda *a: None, flush=lambda: None)
+            self.stdout = types.SimpleNamespace()
+            self.stderr = iter([])
+        def poll(self):
+            return None if self._alive else 0
+        def terminate(self):
+            self.terminated, self._alive = True, False
+        def wait(self, timeout=None):
+            return 0
+        def kill(self):
+            self._alive = False
+    stale, fresh = FakeWorker(), FakeWorker()
+    prov._worker, prov._worker_py = stale, Path("/fake/other/python")
+    spawned = []
+    def fake_popen(argv, **kw):
+        spawned.append(argv[0])
+        return fresh
+    monkeypatch.setattr(pp.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(pp, "venv_python", lambda: Path("/fake/current/python"))
+    monkeypatch.setattr(Path, "is_file", lambda self: True)
+    monkeypatch.setattr(prov, "_read_frame", lambda *a, **k: '{"ok": true, "voice": "default", "is_blend": false}')
+    monkeypatch.setattr(pp.json, "loads", lambda *a, **k: {"ok": True, "result": {}})
+    prov._run_sidecar("synth", {"text": "hi"})
+    assert stale.terminated, "stale-interpreter worker was not terminated"
+    assert spawned == ["/fake/current/python"], "fresh worker not spawned under current interpreter"
+    assert prov._worker is fresh and prov._worker_py == Path("/fake/current/python")

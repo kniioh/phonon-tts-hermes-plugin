@@ -176,6 +176,7 @@ class PhononTTSProvider(TTSProvider):
         self._voice_cache_key: Optional[str] = None
         self._lock = threading.RLock()
         self._worker = None
+        self._worker_py: Optional[Path] = None  # interpreter the live worker was spawned with
         self._worker_lock = threading.Lock()
         self._resolve_cache: dict = {}
         self._warming = False
@@ -318,6 +319,7 @@ class PhononTTSProvider(TTSProvider):
     def _retire_worker(self) -> None:
         """Kill + reap the current worker (unusable: broken framing/EOF)."""
         worker, self._worker = self._worker, None
+        self._worker_py = None
         if worker is None or worker.poll() is not None:
             return
         try:
@@ -396,6 +398,15 @@ class PhononTTSProvider(TTSProvider):
         if not py.is_file():
             raise PhononError(f"phonon sidecar venv missing: run `hermes phonon install` ({py})")
         with self._worker_lock:
+            # A live worker spawned under a different interpreter (e.g. a
+            # warm-up under the launch home) must be replaced, not reused.
+            if self._worker is not None and self._worker.poll() is None and self._worker_py != py:
+                try:
+                    self._worker.terminate(); self._worker.wait(timeout=5)
+                except Exception:
+                    try: self._worker.kill()
+                    except Exception: pass
+                self._worker = None
             for attempt in range(2):
                 stderr_tail: list[str] = []
                 app_error = False
@@ -406,6 +417,7 @@ class PhononTTSProvider(TTSProvider):
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True,
                             env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"})
+                        self._worker_py = py
                         def _drain() -> None:
                             try:
                                 for line in self._worker.stderr:  # type: ignore[union-attr]
@@ -615,6 +627,7 @@ class PhononTTSProvider(TTSProvider):
             self._voice_cache, self._voice_cache_key = None, None
         with self._worker_lock:
             worker, self._worker = self._worker, None
+            self._worker_py = None
         if worker is None or worker.poll() is not None:
             return
         try:
@@ -638,9 +651,13 @@ class PhononTTSProvider(TTSProvider):
             self._warming = True
 
         def _prime() -> None:
+            # The warm thread runs outside the caller's profile scope
+            # (contextvars do not cross threads), so capture the
+            # resolved interpreter now and pin the whole prime to it.
+            py = venv_python()
             try:
                 with tempfile.TemporaryDirectory(prefix="phonon-tts-warm-") as tmp:
-                    self.synthesize("Hello.", str(Path(tmp) / "warm.wav"))
+                    self.synthesize("Hello.", str(Path(tmp) / "warm.wav"), _py=py)
             except Exception as exc:  # warm is best-effort by contract
                 logger.debug("phonon-tts: warm render failed: %s", exc)
             finally:
