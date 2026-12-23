@@ -168,12 +168,13 @@ class Worker:
                 self._locks[key] = lock
             return lock
 
-    def _engine(self, ctor):
+    def _engine(self, ctor, key=None):
         # Callers hold this engine's per-engine lock (synth). Eviction
         # below takes the evicted engine's own lock, so close() never
         # runs mid-render on it; a busy LRU candidate is skipped and
         # the cap is exceeded temporarily rather than closing live.
-        key = self._key(ctor)
+        if key is None:
+            key = self._key(ctor)
         if key in self.engines:
             with self._locks_guard:
                 if key in self.engines:  # recheck: an evictor may have popped it
@@ -296,7 +297,8 @@ class Worker:
             # parallel; same-engine renders serialize (set_conditions
             # is engine-global). The key excludes conditions, so two
             # requests differing only in conditions share one lock.
-            with self._lock_for(self._key(ctor)):
+            key = self._key(ctor)
+            with self._lock_for(key):
                 if "idle_evict_seconds" in payload:
                     try:
                         v = int(payload["idle_evict_seconds"])
@@ -304,7 +306,7 @@ class Worker:
                             self.idle_evict_seconds = v
                     except (TypeError, ValueError):
                         pass  # keep current window on a bad payload value
-                self._evict_idle(self._key(ctor))  # lazy evict-all before rendering
+                self._evict_idle(key)  # lazy evict-all before rendering
                 # Daemon-wide thread policy only: ptts/xn builds the native
                 # pool once at first model load, so per-request threads
                 # only change the reported preference, not the pool.
@@ -316,7 +318,7 @@ class Worker:
                         self._threads = payload.get("threads") or 0
                         ptts.set_num_threads(self._threads)
                         self._threads_set = True
-                tts = self._engine(ctor)
+                tts = self._engine(ctor, key)
                 if "conditions" in ctor:
                     tts.set_conditions(ctor["conditions"])
                 else:
@@ -329,14 +331,15 @@ class Worker:
                 import numpy as np
                 pcm = np.clip(tts.synth(payload["text"], **kwargs), -1.0, 1.0)
                 pcm = (pcm * 32767).astype("<i2")
+                data = pcm.tobytes()
                 if payload.get("response_format") == "pcm":
-                    return "pcm", pcm.tobytes()
+                    return "pcm", data
                 buf = io.BytesIO()
                 with wave.open(buf, "wb") as wf:
                     wf.setnchannels(1)
                     wf.setsampwidth(2)
                     wf.setframerate(SAMPLE_RATE)
-                    wf.writeframes(pcm.tobytes())
+                    wf.writeframes(data)
                 return "wav", buf.getvalue()
         raise PhononError(f"unknown op {op}")
 
