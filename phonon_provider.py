@@ -13,14 +13,15 @@ device=...)``; ``synth(text, voice=..., temperature=..., seed=..., cfg_coef=...)
 
 from __future__ import annotations
 
-import logging
-import re
-import wave
-import tempfile
 import json
+import logging
 import os
+import re
+import select
 import subprocess
+import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -156,8 +157,11 @@ class PhononTTSProvider(TTSProvider):
     Precedence: per-call kwargs (``tts.voice`` / ``tts.model`` / ``tts.speed`` from
     ``speech.synthesis.plugins._plugin_voice_kwargs``) > plugin settings > defaults."""
 
+    REPLY_TIMEOUT = 60  # s, bound on the COMPLETE reply frame per attempt (F1)
+
     def __init__(self, setting: Setting):
         self._setting = setting
+        self._cache_generation = 0  # F2: bumped by release(); stale in-flight cache writes are dropped
         self._voice_cache: Optional[list[dict[str, Any]]] = None
         self._voice_cache_key: Optional[str] = None
         self._lock = threading.RLock()
@@ -284,12 +288,21 @@ class PhononTTSProvider(TTSProvider):
         return self._sidecar_resolve(raw)
 
     def _sidecar_resolve(self, raw: str):
-        key = (raw, self._voice_catalog())
-        if key in self._resolve_cache:
-            return self._resolve_cache[key]
-        result = self._run_sidecar("resolve", {"voice": raw, "voice_catalog": self._voice_catalog()})
+        # F2: one catalog snapshot for key + payload (no second read); lease-scoped
+        # cache: reuse within a lease, release() clears it. Generation check +
+        # publish are atomic under _lock, the same lock release() bumps/clears
+        # under, so a publication completing after release() is dropped.
+        catalog = self._voice_catalog()
+        key = (raw, catalog)
+        with self._lock:
+            if key in self._resolve_cache:
+                return self._resolve_cache[key]
+            generation = self._cache_generation
+        result = self._run_sidecar("resolve", {"voice": raw, "voice_catalog": catalog})
         resolved = (result["voice"], bool(result["is_blend"]), result.get("forward"))
-        self._resolve_cache[key] = resolved
+        with self._lock:
+            if generation == self._cache_generation:
+                self._resolve_cache[key] = resolved
         return resolved
 
     def _retire_worker(self) -> None:
@@ -304,6 +317,61 @@ class PhononTTSProvider(TTSProvider):
             except Exception: pass
             try: worker.wait(timeout=5)
             except Exception: pass
+
+    def _read_frame(self, stdout, op: str) -> str:
+        """Read one newline-terminated reply, bounding the COMPLETE frame (F1).
+
+        Deadline is monotonic and starts after the request flush, per attempt.
+        EOF with a partial (newline-less) line is accepted, as before; EOF with
+        no data returns "" (broken worker). Non-fd streams (test doubles) fall
+        back to plain readline, preserving their existing behaviour.
+        """
+        try:
+            fd = stdout.fileno()
+        except Exception:
+            raw = stdout.readline()
+            if isinstance(raw, bytes):
+                try:
+                    return raw.decode("utf-8")  # strict: corrupt bytes retire the worker
+                except UnicodeDecodeError as exc:
+                    raise PhononError(f"sidecar {op}: reply is not valid UTF-8") from exc
+            return raw
+        deadline = time.monotonic() + self.REPLY_TIMEOUT
+        buf = bytearray()
+        try:
+            poller = select.poll()
+            poller.register(fd, select.POLLIN)
+        except (OSError, ValueError) as exc:
+            raise PhononError(f"sidecar {op} timed out after {self.REPLY_TIMEOUT} s") from exc
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise PhononError(f"sidecar {op} timed out after {self.REPLY_TIMEOUT} s")
+            try:
+                events = poller.poll(int(remaining * 1000))
+            except (OSError, ValueError) as exc:
+                raise PhononError(f"sidecar {op} timed out after {self.REPLY_TIMEOUT} s") from exc
+            if not events:
+                raise PhononError(f"sidecar {op} timed out after {self.REPLY_TIMEOUT} s")
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                if buf:
+                    break
+                raise
+            if not chunk:  # EOF: partial line (if any) is a complete reply
+                break
+            buf.extend(chunk)
+            nl = buf.find(b"\n")
+            if nl >= 0:
+                try:
+                    return bytes(buf[:nl + 1]).decode("utf-8")  # strict
+                except UnicodeDecodeError as exc:
+                    raise PhononError(f"sidecar {op}: reply is not valid UTF-8") from exc
+        try:
+            return bytes(buf).decode("utf-8")  # strict
+        except UnicodeDecodeError as exc:
+            raise PhononError(f"sidecar {op}: reply is not valid UTF-8") from exc
 
     def _run_sidecar(self, op: str, payload: dict) -> dict:
         """One request to the long-lived worker.
@@ -338,14 +406,7 @@ class PhononTTSProvider(TTSProvider):
                         threading.Thread(target=_drain, name="phonon-stderr", daemon=True).start()
                     self._worker.stdin.write(json.dumps({"op": op, "payload": payload}) + "\n")
                     self._worker.stdin.flush()
-                    import select
-                    try:
-                        ready, _, _ = select.select([self._worker.stdout], [], [], 60)
-                        if not ready:
-                            raise PhononError(f"sidecar {op} timed out after 60 s")
-                    except (OSError, ValueError):
-                        pass  # non-selectable stream (test doubles): plain readline
-                    line = self._worker.stdout.readline()
+                    line = self._read_frame(self._worker.stdout, op)
                     if not line:  # broken worker: retry once below
                         raise PhononError("\n".join(stderr_tail[-5:]).strip() or f"sidecar {op} failed")
                     resp = json.loads(line)
@@ -414,16 +475,25 @@ class PhononTTSProvider(TTSProvider):
 
     # ---- catalogs ------------------------------------------------------------------------------
     def list_voices(self) -> list[dict[str, Any]]:
-        """Voice catalog via the sidecar's ``ptts.catalog_voices()`` (cached)."""
+        """Voice catalog via the sidecar's ``ptts.catalog_voices()`` (lease-scoped cache).
+
+        F2: cache is cleared by release() and reused only within a lease;
+        failures are NOT cached (a transient picker failure must retry next call),
+        and a publication completing after release() is dropped by the generation guard.
+        """
         key = self._voice_catalog() or ""
-        if self._voice_cache is not None and self._voice_cache_key == key:
-            return self._voice_cache
-        entries: list[dict[str, Any]] = []
+        with self._lock:
+            if self._voice_cache is not None and self._voice_cache_key == key:
+                return self._voice_cache
+            generation = self._cache_generation
         try:
             entries = self._run_sidecar("voices", {"voice_catalog": key})["entries"]
         except Exception as exc:
             logger.warning("phonon-tts: voice catalog unavailable (%s)", exc)
-        self._voice_cache, self._voice_cache_key = entries, key
+            return []
+        with self._lock:
+            if generation == self._cache_generation:
+                self._voice_cache, self._voice_cache_key = entries, key
         return entries
 
     def list_models(self) -> list[dict[str, Any]]:
@@ -455,17 +525,20 @@ class PhononTTSProvider(TTSProvider):
         ctor: dict[str, Any] = {"model": chosen_model,
                                 "lang": auto_lang(chosen_model, self._setting("lang", None)),
                                 "rewrites": self._rewrites()}
-        if self._quant():
-            ctor["quant"] = self._quant()
-        if self._device():
-            ctor["device"] = self._device()
+        quant = self._quant()  # S4: read once
+        if quant:
+            ctor["quant"] = quant
+        device = self._device()
+        if device:
+            ctor["device"] = device
         resolved = voice or self._setting("voice", None) or DEFAULT_VOICE
         if "+" not in resolved and ":" not in resolved and not _catalog_resolved:
             resolved = self._voice(resolved)  # validates named voices via list_voices()
         kwargs: dict[str, Any] = {"voice": resolved,
                                   "temperature": self._temperature()}
-        if self._seed() is not None:
-            kwargs["seed"] = self._seed()
+        seed = self._seed()  # S4: read once
+        if seed is not None:
+            kwargs["seed"] = seed
         cfg = self._cfg_coef(resolved, precomputed=precomputed)
         if cfg is not None:
             kwargs["cfg_coef"] = cfg
@@ -520,7 +593,16 @@ class PhononTTSProvider(TTSProvider):
         return result["path"]
 
     def release(self) -> None:
-        """Last lease released: kill the long-lived sidecar worker (and engines)."""
+        """Last lease released: kill the long-lived sidecar worker (and engines).
+
+        F2: always clear both catalog caches and bump the generation, even
+        with no live worker, so the next lease re-resolves against the current
+        Hub snapshot instead of reusing a stale pin.
+        """
+        with self._lock:  # same lock as cache check+publish: clear+bump is atomic vs publish
+            self._cache_generation += 1
+            self._resolve_cache.clear()
+            self._voice_cache, self._voice_cache_key = None, None
         with self._worker_lock:
             worker, self._worker = self._worker, None
         if worker is None or worker.poll() is not None:
