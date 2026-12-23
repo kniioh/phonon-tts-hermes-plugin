@@ -935,3 +935,61 @@ def test_uninstall_absence_line_near_miss_keeps_descriptor(monkeypatch, tmp_path
     with pytest.raises(RuntimeError):
         svc.uninstall(cfg, purge=False, run=run)
     assert cfg.plist_path.exists()
+
+# ---- idle eviction -------------------------------------------------------------------------------
+def _synth(w, model, **extra):
+    return w.handle("synth", {"text": "Hi", "ctor": {"model": model}, "kwargs": {}, "voice": "default", **extra})
+
+def _idle_worker(monkeypatch, built, seconds):
+    import time as _t
+    import phonon_server
+    _fake_ptts(monkeypatch, built)
+    monkeypatch.setattr(phonon_server, "_resolve", lambda voice, cat, cwd=None: (voice, False, None))
+    w = phonon_server.Worker(max_engines=4, idle_evict_seconds=seconds)
+    _synth(w, "a"); _synth(w, "b")
+    for k in list(w._last_used):  # age every engine past the window
+        w._last_used[k] = _t.monotonic() - seconds - 1
+    return w
+
+def test_idle_eviction_fires_after_window_and_reloads(monkeypatch):
+    built = []
+    w = _idle_worker(monkeypatch, built, 10)
+    kind, _ = _synth(w, "a")
+    assert kind == "wav"
+    assert ("close", "a") in built and ("close", "b") in built  # evict-all, not just LRU
+    assert len(w.engines) == 1 and built.count("a") == 2 and built.count("b") == 1  # fresh load of a only
+
+def test_idle_eviction_zero_disables(monkeypatch):
+    built = []
+    w = _idle_worker(monkeypatch, built, 0)
+    _synth(w, "a")
+    assert len(w.engines) == 2 and built.count("a") == 1 and ("close", "a") not in built
+
+def test_idle_eviction_includes_mru_engine(monkeypatch):
+    built = []
+    w = _idle_worker(monkeypatch, built, 10)  # b is MRU (synth'd last)
+    _synth(w, "b")
+    assert ("close", "b") in built and built.count("b") == 2  # MRU evicted too, then rebuilt
+
+def test_idle_eviction_skips_engine_mid_render(monkeypatch):
+    built = []
+    w = _idle_worker(monkeypatch, built, 10)
+    lock_b = w._lock_for(w._key({"model": "b"})); lock_b.acquire()  # b mid-render
+    try:
+        _synth(w, "a")
+    finally:
+        lock_b.release()
+    assert ("close", "b") not in built and len(w.engines) == 2  # b untouched; a rebuilt
+
+def test_idle_evict_seconds_env_default_and_bad(monkeypatch):
+    import phonon_server
+    monkeypatch.setenv("PHONON_IDLE_EVICT_SECONDS", "5"); assert phonon_server.Worker().idle_evict_seconds == 5
+    monkeypatch.setenv("PHONON_IDLE_EVICT_SECONDS", "bogus"); assert phonon_server.Worker().idle_evict_seconds == 900
+    monkeypatch.setenv("PHONON_IDLE_EVICT_SECONDS", "0"); assert phonon_server.Worker().idle_evict_seconds == 0
+    monkeypatch.delenv("PHONON_IDLE_EVICT_SECONDS"); assert phonon_server.Worker().idle_evict_seconds == 900
+
+def test_idle_evict_seconds_payload_forwarding(monkeypatch):
+    built = []
+    w = _idle_worker(monkeypatch, built, 900)
+    _synth(w, "a", idle_evict_seconds=10)  # payload tightens window; engines already aged 901s
+    assert w.idle_evict_seconds == 10 and ("close", "b") in built

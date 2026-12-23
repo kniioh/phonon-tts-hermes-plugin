@@ -91,6 +91,11 @@ config_schema:
     default: ""
     label: Daemon service directory
     description: "Directory holding the daemon venv, server copy and HF cache. Empty = the shared default (~/Library/Application Support/hermes-phonon-tts on macOS, ~/.local/share/hermes-phonon-tts on Linux)."
+  idle_evict_seconds:
+    type: int
+    default: 900
+    label: Idle eviction (seconds)
+    description: "Lazy daemon idle eviction: after this many seconds with no render, the next render evicts ALL resident engines (close()) and loads fresh — no background thread. 0 keeps one engine warm at ~250 MB; >0 trades ~1 s reload after idle for lower RSS. Daemon env PHONON_IDLE_EVICT_SECONDS overrides per request."
   prune_caches:
     type: bool
     default: false

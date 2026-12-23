@@ -211,6 +211,7 @@ cosmetic: the same sentence renders byte-differently with `all` vs
 | `voice_catalog` | `""` (ptts default) | Where to look up voices: an `hf://owner/name[@rev]` catalog or a local JSONL/folder. Blank uses ptts' pinned default (165 voices). |
 | `device` | `""` (= auto) | Where to run: `auto`, `cpu`, `metal`, `cuda`, `vulkan`. Blank = automatic. |
 | `voice_compatible` | `false` | On: the gateway turns renders into voice bubbles (Telegram-style) instead of audio attachments. |
+| `idle_evict_seconds` | `900` | Lazy daemon idle eviction: after this many seconds with no render, the next render evicts all resident engines and loads fresh. `0` keeps engines warm (~250 MB each); `>0` trades ~1 s reload after idle for lower RSS. |
 | `prune_caches` | `false` | Opt in to a deterministic cache prune on `hermes phonon install` / `restart`, before the daemon starts: `blend-*.safetensors` older than `prune_caches_max_age_days` and HF hub snapshots not accessed within that age (via `huggingface_hub.scan_cache_dir`). Never touches the venv or a healthy daemon's loaded weights; reports paths + bytes freed. Default off. |
 | `prune_caches_max_age_days` | `30` | Only used when `prune_caches` is true. Entries older / not accessed within this many days are removed. |
 
@@ -218,6 +219,17 @@ Larger `40m` checkpoints trade memory for quality: each resident engine
 costs roughly the same per-engine runtime regardless of weight size, so
 the daemon keeps at most 2 engines resident (daemon env
 `PHONON_MAX_ENGINES`, default 2) and evicts the least-recently-used one.
+
+### Idle eviction
+
+Per-engine runtime dominates memory — each resident engine costs roughly
+250 MB regardless of weight size, while steady-state renders take
+0.10–0.12 s and a reload after idle takes ~1 s warm (~3 s cold). So after
+`idle_evict_seconds` (default 900 s) with no render, the next render
+lazily evicts **all** resident engines (including the most-recently-used
+one) and loads fresh; there is no background thread. Set it to `0` to
+keep engines warm all day at ~250 MB each, or override with the daemon
+env `PHONON_IDLE_EVICT_SECONDS`. Engines mid-render are never closed.
 
 Per-reply overrides (top-level `tts.voice` / `tts.model` /
 `tts.speed`) win over the settings.

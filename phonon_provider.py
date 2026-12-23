@@ -376,6 +376,14 @@ class PhononTTSProvider(TTSProvider):
             return None
         return value if value > 0 else None
 
+    def _idle_evict_seconds(self) -> Optional[int]:
+        try:
+            raw = self._setting("idle_evict_seconds", 900)
+            value = 900 if raw in (None, "") else int(raw)
+        except (TypeError, ValueError):
+            return None
+        return value if value >= 0 else None
+
     def _device(self) -> Optional[str]:
         raw = str(self._setting("device", "") or "").strip()
         return raw or None
@@ -534,6 +542,7 @@ class PhononTTSProvider(TTSProvider):
         return {"text": text, "voice": raw_voice if is_blend else resolved_voice,
                 "ctor": ctor, "kwargs": kwargs, "is_blend": is_blend,
                 "voice_catalog": catalog_value, "threads": self._threads(),
+                "idle_evict_seconds": self._idle_evict_seconds(),
                 "response_format": response_format, "cwd": str(Path.cwd())}
 
     def release(self) -> None:
