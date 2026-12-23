@@ -17,12 +17,14 @@ import logging
 import re
 import wave
 import tempfile
+import json
+import os
+import subprocess
 import threading
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 from agent.tts_provider import TTSProvider
-from .blend import BlendError, Catalog, blend_voices, effective_voice_catalog, resolve_catalog
 
 Setting = Callable[[str, Any], Any]
 logger = logging.getLogger(__name__)
@@ -62,6 +64,19 @@ DELTA_MIN, DELTA_MAX = -0.5, 2.0
 
 class PhononError(RuntimeError):
     """A ptts invocation failed, or a setting/voice is unusable."""
+
+
+def venv_python() -> Path:
+    """Sidecar Python: $PHONON_PYTHON, else $HERMES_HOME/phonon-venv/bin/python."""
+    override = os.environ.get("PHONON_PYTHON")
+    if override:
+        return Path(override).expanduser()
+    home = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes").expanduser()
+    return home / "phonon-venv" / "bin" / "python"
+
+
+def sidecar_script() -> Path:
+    return Path(__file__).resolve().parent / "sidecar.py"
 
 
 def resolve_model(model: Optional[str]) -> str:
@@ -160,12 +175,8 @@ class PhononTTSProvider(TTSProvider):
 
     # ---- availability -------------------------------------------------------------------------
     def is_available(self) -> bool:
-        """Pickers call this on every paint: import check only, no model load, no network."""
-        try:
-            import ptts  # noqa: F401
-            return True
-        except ImportError:
-            return False
+        """Sidecar venv present (file check only; no import, no model load)."""
+        return venv_python().is_file()
 
     # ---- settings resolution ------------------------------------------------------------------
     def _model(self, model: Optional[str] = None) -> str:
@@ -174,21 +185,15 @@ class PhononTTSProvider(TTSProvider):
     def default_voice(self) -> Optional[str]:
         return str(self._setting("voice", None) or DEFAULT_VOICE)
 
-    def _catalog(self) -> Catalog:
-        try:
-            return resolve_catalog(self._voice_catalog())
-        except BlendError as exc:
-            raise PhononError(str(exc)) from None
+    def _catalog(self):
+        raise PhononError("catalog resolution lives in the sidecar")
 
-    def _voice(self, voice: Optional[str] = None, *, catalog: Catalog | None = None) -> str:
+    def _voice(self, voice: Optional[str] = None, *, catalog=None) -> str:
         chosen = (voice or self._setting("voice", None) or DEFAULT_VOICE).strip()
         if "+" in chosen or ":" in chosen:
             entries = parse_voice_string(chosen)
             if len(entries) > 1:
-                try:
-                    return str(blend_voices(entries, catalog=catalog))
-                except BlendError as exc:
-                    raise PhononError(str(exc)) from None
+                return chosen  # blend resolved by the sidecar
             chosen = str(entries[0]["voice"])
         if chosen.endswith(".safetensors") and Path(chosen).is_file():
             return chosen  # direct path: no catalog/Hub lookup
@@ -232,38 +237,48 @@ class PhononTTSProvider(TTSProvider):
             return None
         return value if value > 0 else None
 
-    def _resolve_voice(self, voice: Optional[str] = None) -> tuple[str, bool]:
-        """Voice string -> (synth ``voice`` kwarg, is_blend). A single entry is a plain
-        voice; 2+ entries blend into a cached .safetensors (still precomputed,
-        so CFG stays 1.0-only — see _cfg_coef)."""
+    def _resolve_voice(self, voice: Optional[str] = None):
+        """Voice string -> (voice for sidecar, is_blend, forward_catalog).
+
+        Non-trivial resolution (catalog validation, blends) runs in the
+        sidecar; direct paths and the checkpoint `default` need none.
+        """
         raw = (voice or self._setting("voice", None) or DEFAULT_VOICE).strip()
         entries = parse_voice_string(raw) if ("+" in raw or ":" in raw) else None
-        # One classification decides catalog resolution: direct .safetensors paths
-        # and the checkpoint `default` need no catalog; everything else does.
-        # An explicit voice_catalog still resolves for named voices.
         if entries and len(entries) > 1:
-            is_direct = all(
-                str(e["voice"]).endswith(".safetensors") and Path(str(e["voice"])).is_file()
-                for e in entries)
-            needs_catalog = not is_direct
-        elif entries:
-            is_direct = str(entries[0]["voice"]).endswith(".safetensors") \
-                and Path(str(entries[0]["voice"])).is_file()
-            needs_catalog = not is_direct and str(entries[0]["voice"]) != DEFAULT_VOICE
-        else:
-            is_direct = _voice_pathish(raw)
-            needs_catalog = not is_direct and raw != DEFAULT_VOICE
-        cat = self._catalog() if needs_catalog or (self._voice_catalog() and not is_direct) else None
-        if "+" not in raw and ":" not in raw:
-            return self._voice(raw, catalog=cat), False, cat
-        if entries is None:
-            entries = parse_voice_string(raw)
-        if len(entries) == 1:
-            return self._voice(entries[0]["voice"], catalog=cat), False, cat
+            is_direct = all(str(e["voice"]).endswith(".safetensors") and Path(str(e["voice"])).is_file() for e in entries)
+            if not is_direct:
+                return self._sidecar_resolve(raw)
+            return raw, True, None
+        if entries:
+            v = str(entries[0]["voice"])
+            if v.endswith(".safetensors") and Path(v).is_file():
+                return v, False, None
+            if v == DEFAULT_VOICE:
+                return v, False, None
+            return self._sidecar_resolve(raw)
+        if _voice_pathish(raw):
+            return raw, False, None
+        if raw == DEFAULT_VOICE:
+            return raw, False, None
+        return self._sidecar_resolve(raw)
+
+    def _sidecar_resolve(self, raw: str):
+        result = self._run_sidecar("resolve", {"voice": raw, "voice_catalog": self._voice_catalog()})
+        return result["voice"], bool(result["is_blend"]), result.get("forward")
+
+    def _run_sidecar(self, op: str, payload: dict) -> dict:
+        py = venv_python()
+        if not py.is_file():
+            raise PhononError(f"phonon sidecar venv missing: run `hermes phonon install` ({py})")
         try:
-            return str(blend_voices(entries, catalog=cat)), True, cat
-        except BlendError as exc:
-            raise PhononError(str(exc)) from None
+            proc = subprocess.run([str(py), str(sidecar_script()), op], input=json.dumps(payload),
+                                  capture_output=True, text=True, check=False)
+        except OSError as exc:
+            raise PhononError(f"phonon sidecar failed to start: {exc}") from None
+        if proc.returncode != 0:
+            raise PhononError(proc.stderr.strip() or f"sidecar {op} failed")
+        return json.loads(proc.stdout)
 
     def _cfg_coef(self, voice: str, *, precomputed: bool = False) -> Optional[float]:
         """Only forwarded when configured (0/empty = leave ptts' own default). ptts 0.10.0
@@ -308,25 +323,13 @@ class PhononTTSProvider(TTSProvider):
 
     # ---- catalogs ------------------------------------------------------------------------------
     def list_voices(self) -> list[dict[str, Any]]:
-        """Voice catalog via ``ptts.catalog_voices()`` (cached; empty on failure)."""
+        """Voice catalog via the sidecar's ``ptts.catalog_voices()`` (cached)."""
         key = self._voice_catalog() or ""
         if self._voice_cache is not None and self._voice_cache_key == key:
             return self._voice_cache
         entries: list[dict[str, Any]] = []
         try:
-            import ptts
-            try:
-                pinned = effective_voice_catalog(key) if key else None
-            except Exception:
-                pinned = None
-            kwargs = {"catalog": pinned or key or ptts.DEFAULT_VOICE_CATALOG}
-            try:
-                raw = ptts.catalog_voices(**kwargs)
-            except TypeError:
-                raw = ptts.catalog_voices()
-            entries = [{"id": v["name"], "display": v["name"], "language": v.get("language"),
-                        "voice_id": v.get("voice_id"), "description": v.get("description")}
-                       for v in raw]
+            entries = self._run_sidecar("voices", {"voice_catalog": key})["entries"]
         except Exception as exc:
             logger.warning("phonon-tts: voice catalog unavailable (%s)", exc)
         self._voice_cache, self._voice_cache_key = entries, key
@@ -352,7 +355,7 @@ class PhononTTSProvider(TTSProvider):
 
     def synth_kwargs(self, *, voice: Optional[str] = None, model: Optional[str] = None,
                      speed: Optional[float] = None, precomputed: bool = False,
-                     catalog: Catalog | None = None, _catalog_resolved: bool = False) -> dict[str, Any]:
+                     catalog=None, _catalog_resolved: bool = False) -> dict[str, Any]:
         """(TTS constructor kwargs, synth kwargs) for one render (pure apart from settings)."""
         chosen_model = self._model(model)
         if speed is None:
@@ -365,39 +368,19 @@ class PhononTTSProvider(TTSProvider):
             ctor["quant"] = self._quant()
         if self._device():
             ctor["device"] = self._device()
-        cat = catalog
-        if self._voice_catalog() and not _catalog_resolved:
-            cat = self._catalog()  # fatal on failure: never a floating hf:// catalog
-        if cat is not None and cat.forward:
-            ctor["voice_catalog"] = cat.forward
-        kwargs: dict[str, Any] = {"voice": self._voice(voice, catalog=cat),
+        resolved = voice or self._setting("voice", None) or DEFAULT_VOICE
+        if "+" not in resolved and ":" not in resolved:
+            resolved = self._voice(resolved)  # validates named voices via list_voices()
+        kwargs: dict[str, Any] = {"voice": resolved,
                                   "temperature": self._temperature()}
         if self._seed() is not None:
             kwargs["seed"] = self._seed()
-        cfg = self._cfg_coef(self._voice(voice, catalog=cat), precomputed=precomputed)
+        cfg = self._cfg_coef(resolved, precomputed=precomputed)
         if cfg is not None:
             kwargs["cfg_coef"] = cfg
         if delta is not None:
             ctor["conditions"] = {"duration_delta": delta}
         return ctor, kwargs
-
-    def _tts(self, ctor: dict[str, Any]):
-        """Cached ptts.TTS keyed by constructor kwargs (model load is the slow part)."""
-        key = tuple(sorted((k, str(v)) for k, v in ctor.items() if k != "conditions"))
-        if getattr(self, "_tts_cache_key", None) == key and getattr(self, "_tts_obj", None) is not None:
-            # set_conditions replaces; neutral renders must clear a prior delta.
-            self._tts_obj.set_conditions(ctor.get("conditions") or {})
-            return self._tts_obj
-        import ptts
-        if self._threads():
-            ptts.set_num_threads(self._threads())
-        conditions = ctor.pop("conditions", None)
-        model = ctor.pop("model")
-        tts = ptts.TTS(model, **ctor)
-        if conditions:
-            tts.set_conditions(conditions)
-        self._tts_cache_key, self._tts_obj = key, tts
-        return tts
 
     def synthesize(self, text: str, output_path: str, *, voice: Optional[str] = None,
                    model: Optional[str] = None, speed: Optional[float] = None,
@@ -405,25 +388,22 @@ class PhononTTSProvider(TTSProvider):
         """One ``synth()`` call writing a 24 kHz mono int16 WAV (per the provider
         contract the returned path carries the real extension; Hermes converts)."""
         if not self.is_available():
-            raise PhononError("ptts Python API not installed — `pip install ptts`")
+            raise PhononError("phonon sidecar venv missing — run `hermes phonon install`")
         if len(text) > MAX_TEXT_HINT:
             logger.debug("phonon-tts: %d chars in one render (Hermes normally pre-chunks TTS text)", len(text))
         path = Path(output_path)
         if path.suffix.lower() != ".wav":
             path = path.with_suffix(".wav")
-        chosen_voice, is_blend, cat = self._resolve_voice(voice)
+        chosen_voice, is_blend, forward = self._resolve_voice(voice)
         ctor, kwargs = self.synth_kwargs(voice=chosen_voice, model=model, speed=speed,
-                                         precomputed=is_blend, catalog=cat,
-                                         _catalog_resolved=True)
+                                         precomputed=is_blend, _catalog_resolved=True)
+        if forward:
+            ctor["voice_catalog"] = forward
+        payload = {"text": text, "output": str(path), "ctor": ctor, "kwargs": kwargs,
+                   "voice": chosen_voice, "is_blend": is_blend, "threads": self._threads()}
         try:
-            with self._lock:
-                tts = self._tts(ctor)
-                if is_blend:
-                    name = Path(chosen_voice).stem  # blend-<hash> (unique per cache key)
-                    tts.add_voice(name, chosen_voice)
-                    kwargs["voice"] = name
-                wave_f32 = tts.synth(text, **kwargs)
-        except Exception as exc:
+            result = self._run_sidecar("synth", payload)
+        except PhononError as exc:
             if "gated" in str(exc).lower() or "GatedRepo" in str(exc):
                 repo = (self._model(model) or "").removeprefix("hf://")
                 raise PhononError(
@@ -431,15 +411,9 @@ class PhononTTSProvider(TTSProvider):
                     f"https://huggingface.co/{repo.split('@')[0]} with the signed-in account "
                     f"(`hf auth whoami`), run `hf auth login` (or set HF_TOKEN), then retry.") from None
             raise PhononError(f"ptts synth failed: {exc}") from None
-        import numpy as np
-        pcm = np.clip(wave_f32, -1.0, 1.0)
-        pcm = (pcm * 32767).astype("<i2")
-        with wave.open(str(path), "wb") as wf:
-            wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(24000)
-            wf.writeframes(pcm.tobytes())
-        if path.stat().st_size <= 44:
+        if Path(result["path"]).stat().st_size <= 44:
             raise PhononError("ptts produced no audio")
-        return str(path)
+        return result["path"]
 
     def warm(self) -> None:
         """Pre-materialize the model/voice caches in the background so the first reply does not

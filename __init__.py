@@ -15,3 +15,7 @@ def register(ctx) -> None:
         return default if value in (None, "") else value
 
     ctx.register_tts_provider(PhononTTSProvider(setting))
+    from .phonon_cli import make_handler, setup_parser
+    ctx.register_cli_command(name="phonon", help="Manage the local Phonon sidecar venv",
+        setup_fn=setup_parser, handler_fn=make_handler(),
+        description="Install the external phonon-venv used by tts.provider: phonon.")

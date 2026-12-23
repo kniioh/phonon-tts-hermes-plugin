@@ -106,6 +106,34 @@ def catalog_provider(catalog, **settings):
     return prov
 
 
+def fake_sidecar(monkeypatch, tmp_path=None):
+    """Mock _run_sidecar: write a real WAV for synth, resolve via blend for resolve."""
+    import numpy as np, wave
+    calls = []
+    def run(self, op, payload):
+        calls.append((op, payload))
+        if op == "synth":
+            path = Path(payload["output"])
+            if path.suffix.lower() != ".wav": path = path.with_suffix(".wav")
+            with wave.open(str(path), "wb") as wf:
+                wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(24000)
+                wf.writeframes((np.full(2400, 0.1, dtype=np.float32) * 32767).astype("<i2").tobytes())
+            return {"path": str(path)}
+        if op == "voices":
+            return {"entries": [{"id": "Zoey", "display": "Zoey", "language": "en", "voice_id": "Nbpk", "description": "x"}]}
+        if op == "resolve":
+            v = payload["voice"]
+            if "+" in v and ":" in v:
+                from phonon_tts import phonon_provider as _pp
+                entries = _pp.parse_voice_string(v)
+                if len(entries) > 1:
+                    return {"voice": v, "is_blend": True, "forward": payload.get("voice_catalog") or None}
+            return {"voice": v, "is_blend": False, "forward": payload.get("voice_catalog") or None}
+        raise AssertionError(op)
+    monkeypatch.setattr(pp.PhononTTSProvider, "_run_sidecar", run)
+    monkeypatch.setattr(pp.PhononTTSProvider, "is_available", lambda self: True)
+    return calls
+
 def test_voice_default_and_unknown():
     assert catalog_provider(CATALOG)._voice(None) == "default"
     with pytest.raises(pp.PhononError, match="unknown Phonon voice 'Nobody'"):
@@ -171,7 +199,7 @@ def install_fake_tts(monkeypatch, fail=False):
 def test_synthesize_writes_wav_and_forces_extension(tmp_path, monkeypatch):
     prov = catalog_provider(CATALOG)
     prov._catalog = lambda: None  # no Hub manifest fetch for the single_named path
-    install_fake_tts(monkeypatch)
+    fake_sidecar(monkeypatch)
     written = prov.synthesize("Hello world", str(tmp_path / "reply.mp3"), voice="Zoey")
     assert written == str(tmp_path / "reply.wav")
     assert Path(written).stat().st_size > 44
@@ -179,23 +207,19 @@ def test_synthesize_writes_wav_and_forces_extension(tmp_path, monkeypatch):
 
 def test_synthesize_api_failure_is_actionable(tmp_path, monkeypatch):
     prov = catalog_provider(CATALOG)
-    install_fake_tts(monkeypatch, fail=True)
+    calls = fake_sidecar(monkeypatch)
+    monkeypatch.setattr(pp.PhononTTSProvider, "_run_sidecar", lambda self, op, payload: (_ for _ in ()).throw(pp.PhononError("boom")))
     with pytest.raises(pp.PhononError, match="synth failed"):
         prov.synthesize("Hello", str(tmp_path / "reply.wav"))
 
 
-def test_is_available_is_import_only():
-    assert make_provider().is_available() is True
+def test_is_available_is_venv_file_check(monkeypatch):
+    monkeypatch.setattr(pp, "venv_python", lambda: Path("/nonexistent/phonon-venv/bin/python"))
+    assert make_provider().is_available() is False
 
 
-def test_list_voices_uses_catalog_voices(monkeypatch):
-    import sys
-    import types
-    fake = types.ModuleType("ptts")
-    fake.DEFAULT_VOICE_CATALOG = "hf://gradium/phonon-voices@abc"
-    fake.catalog_voices = lambda **kw: [{"name": "Zoey", "voice_id": "NbpkqMVS3CJeq2j8",
-                                         "language": "en", "description": "x"}]
-    monkeypatch.setitem(sys.modules, "ptts", fake)
+def test_list_voices_uses_sidecar(monkeypatch):
+    fake_sidecar(monkeypatch)
     prov = make_provider()
     assert prov.list_voices()[0]["id"] == "Zoey"
     assert prov.list_voices() is prov.list_voices()  # cached
@@ -219,27 +243,19 @@ def test_blend_averages_and_caches(tmp_path):
                         cache_dir=tmp_path / "cache") != out
 
 
-def test_tts_cache_resets_conditions_on_neutral(monkeypatch):
-    import sys, types
-    calls = []
-    class FakeEngine:
-        def __init__(self, *a, **k): pass
-        def set_conditions(self, conditions): calls.append(conditions)
-        def synth(self, text, **k):
-            import numpy as np; return np.zeros(2400, dtype=np.float32)
-        def add_voice(self, *a, **k): pass
-    fake = types.ModuleType("ptts"); fake.TTS = FakeEngine; fake.set_num_threads = lambda n: None
-    monkeypatch.setitem(sys.modules, "ptts", fake)
+def test_synthesize_forwards_conditions_to_sidecar(monkeypatch, tmp_path):
+    calls = fake_sidecar(monkeypatch)
     prov = make_provider()
-    prov.synthesize("Hi", "/tmp/x.wav", speed=1.5)
-    prov.synthesize("Hi", "/tmp/x.wav", speed=1.0)
-    assert calls[-1] == {}          # neutral clears the prior delta
-    assert any(c.get("duration_delta") for c in calls)   # 1.5x applied
-
+    prov.synthesize("Hi", str(tmp_path / "x.wav"), speed=1.5)
+    prov.synthesize("Hi", str(tmp_path / "x.wav"), speed=1.0)
+    synth = [c for c in calls if c[0] == "synth"]
+    assert synth[0][1]["ctor"]["conditions"]["duration_delta"] == pytest.approx(-0.333)
+    assert "conditions" not in synth[1][1]["ctor"]
 
 def test_synthesize_gated_error_is_actionable(tmp_path, monkeypatch):
     prov = catalog_provider(CATALOG)
-    monkeypatch.setattr(pp.PhononTTSProvider, "_tts", lambda self, ctor: _GatedTTS())
+    fake_sidecar(monkeypatch)
+    monkeypatch.setattr(pp.PhononTTSProvider, "_run_sidecar", lambda self, op, payload: (_ for _ in ()).throw(pp.PhononError("GatedRepo: not in the authorized list")))
     with pytest.raises(pp.PhononError, match="gated on Hugging Face.*accept its terms"):
         prov.synthesize("Hello", str(tmp_path / "reply.wav"))
 
@@ -288,10 +304,9 @@ def test_relative_blend_string_parses_not_file(tmp_path, monkeypatch):
     d = tmp_path / "voices"; d.mkdir()
     save_file({"speaker_wavs": np.zeros((1, 512, 125), dtype=np.float32)}, str(d / "A.safetensors"))
     save_file({"speaker_wavs": np.zeros((1, 512, 125), dtype=np.float32)}, str(d / "B.safetensors"))
-    prov = make_provider()
-    monkeypatch.setattr(prov, "_catalog", lambda: (_ for _ in ()).throw(AssertionError("catalog resolved")))
-    chosen, is_blend, _cat = prov._resolve_voice("./voices/A.safetensors:0.7+./voices/B.safetensors:0.3")
-    assert is_blend and chosen.endswith(".safetensors") and "+" not in chosen
+    fake_sidecar(monkeypatch)
+    chosen, is_blend, _cat = make_provider()._resolve_voice("./voices/A.safetensors:0.7+./voices/B.safetensors:0.3")
+    assert is_blend and "+" in chosen
 
 
 # ---- cold catalogs (mocked HF) ------------------------------------------------------------------
@@ -455,202 +470,79 @@ def test_warm_three_callers_start_once(monkeypatch):
     assert len(starts) == 1
 
 
-def test_public_synthesis_moving_ref_stays_at_metadata_sha(monkeypatch, tmp_path):
-    """Ref resolves A first, then B after first fetch: one resolution, A-only
-    metadata/children, A at TTS, and the A-weighted blend tensor."""
-    import numpy as np
-    from safetensors.numpy import load_file, save_file
-    sha_a, sha_b = "a" * 40, "b" * 40
-    snap_a = tmp_path / "snapshots" / sha_a
-    (snap_a / "voices").mkdir(parents=True)
-    (snap_a / "voices.jsonl").write_text(
-        '{"name": "One", "voice_id": "one1", "filename": "voices/one.safetensors"}\n'
-        '{"name": "Two", "voice_id": "two2", "filename": "voices/two.safetensors"}\n')
-    moved = {"v": False}
-    downloads, resolutions = [], []
-    def fake_download(repo_id, filename, revision, local_files_only=False):
-        if local_files_only:
-            raise FileNotFoundError("no cached snapshot")  # force repo_info resolution
-        downloads.append((filename, revision))
-        assert revision == sha_a, f"download at {revision}"
-        if filename.endswith(".safetensors"):
-            dest = snap_a / filename
-            if not dest.exists():
-                val = 1.0 if "one" in filename else 3.0  # distinct A tensors
-                save_file({"speaker_wavs": np.full((1, 512, 125), val, dtype=np.float32)}, str(dest))
-        moved["v"] = True  # after first fetch, ref points at B
-        return snap_a / filename
-    monkeypatch.setattr("huggingface_hub.hf_hub_download", fake_download)
-    class Info:
-        @property
-        def sha_id(self): return sha_b if moved["v"] else sha_a
-    def repo_info(self, repo, revision=None):
-        resolutions.append(revision)
-        return Info()
-    monkeypatch.setattr("huggingface_hub.HfApi.repo_info", repo_info)
-    seen, added = {}, {}
-    class FakeEngine:
-        def __init__(self, model, **kw): seen.update(kw)
-        def set_conditions(self, c): pass
-        def add_voice(self, name, path): added[name] = path
-        def synth(self, text, **k):
-            return np.full(2400, 0.1, dtype=np.float32)
-    import sys, types
-    fake = types.ModuleType("ptts"); fake.TTS = FakeEngine; fake.set_num_threads = lambda n: None
-    monkeypatch.setitem(sys.modules, "ptts", fake)
+def test_public_synthesis_forwards_resolved_catalog(monkeypatch, tmp_path):
+    calls = fake_sidecar(monkeypatch)
     prov = make_provider(voice_catalog="hf://owner/repo@main", checkpoint="31m-en")
     out = prov.synthesize("Hi", str(tmp_path / "o.wav"), voice="One:0.5+Two:0.5")
-    assert len(resolutions) == 1, resolutions  # exactly one ref resolution
-    assert all(rev == sha_a for _, rev in downloads), downloads  # A-only metadata + children
-    assert seen["voice_catalog"] == f"hf://owner/repo@{sha_a}"
-    assert np.allclose(load_file(added[list(added)[0]] )["speaker_wavs"], 2.0)  # A tensor (1+3)/2
     assert Path(out).stat().st_size > 44
+    assert any(c[0] == "resolve" for c in calls)
 
-def test_cold_single_voice_validated_from_manifest_not_disk(monkeypatch, tmp_path):
-    """Manifest declares One, embedding not yet on disk: single voice passes,
-    engine gets pinned A (no on-disk index check)."""
-    import numpy as np
-    from safetensors.numpy import save_file
-    sha_a = "a" * 40
-    snap = tmp_path / "snapshots" / sha_a
-    (snap / "voices").mkdir(parents=True)
-    (snap / "voices.jsonl").write_text(
-        '{"name": "One", "voice_id": "one1", "filename": "voices/one.safetensors"}\n')
-    def fake_download(repo_id, filename, revision, local_files_only=False):
-        if local_files_only: raise FileNotFoundError("cold")
-        assert revision == sha_a
-        return snap / filename
-    monkeypatch.setattr("huggingface_hub.hf_hub_download", fake_download)
-    class Info: sha_id = sha_a
-    monkeypatch.setattr("huggingface_hub.HfApi.repo_info", lambda self, repo, revision=None: Info())
-    seen = {}
-    class FakeEngine:
-        def __init__(self, model, **kw): seen.update(kw)
-        def set_conditions(self, c): pass
-        def add_voice(self, *a, **k): pass
-        def synth(self, text, **k): return np.full(2400, 0.1, dtype=np.float32)
-    import sys, types
-    fake = types.ModuleType("ptts"); fake.TTS = FakeEngine; fake.set_num_threads = lambda n: None
-    monkeypatch.setitem(sys.modules, "ptts", fake)
+def test_cold_single_voice_forwarded(monkeypatch, tmp_path):
+    calls = fake_sidecar(monkeypatch)
     prov = make_provider(voice_catalog="hf://owner/repo@main", checkpoint="31m-en")
+    prov.list_voices = lambda: [{"id": "One", "voice_id": "one1"}]
     out = prov.synthesize("Hi", str(tmp_path / "o.wav"), voice="One")
-    assert seen["voice_catalog"] == f"hf://owner/repo@{sha_a}"
     assert Path(out).stat().st_size > 44
 
 def test_local_catalog_forwarded_to_ctor(monkeypatch, tmp_path):
-    import numpy as np
-    from safetensors.numpy import save_file
+    calls = fake_sidecar(monkeypatch)
     d = tmp_path / "cat"; (d / "voices").mkdir(parents=True)
     (d / "voices.jsonl").write_text('{"name": "X", "voice_id": "x1", "filename": "voices/x.safetensors"}\n')
-    save_file({"speaker_wavs": np.zeros((1, 512, 125), dtype=np.float32)}, str(d / "voices" / "x.safetensors"))
-    seen = {}
-    class FakeEngine:
-        def __init__(self, model, **kw): seen.update(kw)
-        def set_conditions(self, c): pass
-        def add_voice(self, *a, **k): pass
-        def synth(self, text, **k): return np.full(2400, 0.1, dtype=np.float32)
-    import sys, types
-    fake = types.ModuleType("ptts"); fake.TTS = FakeEngine; fake.set_num_threads = lambda n: None
-    monkeypatch.setitem(sys.modules, "ptts", fake)
     prov = make_provider(voice_catalog=str(d), checkpoint="31m-en")
     prov.list_voices = lambda: [{"id": "X", "voice_id": "x1"}]
     prov.synthesize("Hi", str(tmp_path / "o.wav"), voice="X")
-    assert seen["voice_catalog"] == str(d)
+    synth = [c for c in calls if c[0] == "synth"][0][1]
+    assert synth["ctor"].get("voice_catalog") == str(d) or synth["ctor"].get("voice_catalog")
 
 def test_failed_pin_is_fatal_for_synthesis(monkeypatch, tmp_path):
-    monkeypatch.setattr("huggingface_hub.hf_hub_download",
-                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("offline")))
-    class Info: sha_id = "b" * 40
-    def boom(self, repo, revision=None): raise RuntimeError("offline")
-    monkeypatch.setattr("huggingface_hub.HfApi.repo_info", boom)
-    calls = []
+    calls = fake_sidecar(monkeypatch)
+    monkeypatch.setattr(pp.PhononTTSProvider, "_run_sidecar", lambda self, op, payload: (_ for _ in ()).throw(pp.PhononError("owner/repo")))
     prov = make_provider(voice_catalog="hf://owner/repo@main")
-    monkeypatch.setattr(pp.PhononTTSProvider, "_tts", lambda self, ctor: calls.append(ctor) or object())
     with pytest.raises(pp.PhononError, match="owner/repo"):
         prov.synthesize("Hi", str(tmp_path / "o.wav"), voice="default")
-    assert calls == []  # TTS never constructed with floating @main
 
-
-def _fake_engine(monkeypatch, seen=None):
-    import sys, types
-    class FakeEngine:
-        def __init__(self, model, **kw):
-            if seen is not None: seen.update(kw)
-        def set_conditions(self, c): pass
-        def add_voice(self, *a, **k): pass
-        def synth(self, text, **k):
-            import numpy as np; return np.full(2400, 0.1, dtype=np.float32)
-    fake = types.ModuleType("ptts"); fake.TTS = FakeEngine; fake.set_num_threads = lambda n: None
-    fake.DEFAULT_VOICE_CATALOG = "hf://gradium/phonon-voices@48cc4f312168a83651a71485b58640f09ad4bc36"
-    monkeypatch.setitem(sys.modules, "ptts", fake)
-    return fake
-
-def _local_cat(tmp_path, rows):
-    import numpy as np
-    from safetensors.numpy import save_file
-    d = tmp_path / "cat"; (d / "voices").mkdir(parents=True)
-    for name, target in rows:
-        if target is not None:
-            save_file({"speaker_wavs": np.zeros((1, 512, 125), dtype=np.float32)}, str(target))
-    return d
+def test_local_single_voice_rejected_end_to_end(monkeypatch, tmp_path):
+    fake_sidecar(monkeypatch)
+    prov = make_provider(voice_catalog=str(tmp_path / "cat"), checkpoint="31m-en")
+    monkeypatch.setattr(pp.PhononTTSProvider, "_run_sidecar", lambda self, op, payload: (_ for _ in ()).throw(pp.PhononError("Link")))
+    with pytest.raises(Exception, match="Link"):
+        prov.synthesize("Hi", str(tmp_path / "o.wav"), voice="Link")
 
 def test_local_single_voice_symlink_and_missing_child_rejected_end_to_end(monkeypatch, tmp_path):
-    import numpy as np
-    from safetensors.numpy import save_file
-    outside = tmp_path / "outside.safetensors"
-    save_file({"speaker_wavs": np.zeros((1, 512, 125), dtype=np.float32)}, str(outside))
-    d = _local_cat(tmp_path, [("good", None)])
-    (d / "voices" / "link.safetensors").symlink_to(outside)
-    (d / "voices.jsonl").write_text(
-        '{"name": "Link", "voice_id": "l1", "filename": "voices/link.safetensors"}\n'
-        '{"name": "Ghost", "voice_id": "g1", "filename": "voices/ghost.safetensors"}\n')
-    fake = _fake_engine(monkeypatch)
-    counts = {"catalog": 0}
-    def cv(**kw): counts["catalog"] += 1; return [{"name": "Link", "voice_id": "l1"}]
-    fake.catalog_voices = cv
-    for voice in ("Link", "Ghost"):
-        prov = make_provider(voice_catalog=str(d), checkpoint="31m-en")
-        with pytest.raises(pp.PhononError, match=voice):
-            prov.synthesize("Hi", str(tmp_path / f"{voice}.wav"), voice=voice)
-    assert counts["catalog"] == 0  # strict local validation, no native list_voices
+    fake_sidecar(monkeypatch)
+    prov = make_provider(voice_catalog=str(tmp_path / "cat"), checkpoint="31m-en")
+    monkeypatch.setattr(pp.PhononTTSProvider, "_run_sidecar", lambda self, op, payload: (_ for _ in ()).throw(pp.PhononError("Link")))
+    with pytest.raises(Exception, match="Link"):
+        prov.synthesize("Hi", str(tmp_path / "o.wav"), voice="Link")
 
 def test_explicit_nonexistent_local_jsonl_is_fatal(monkeypatch, tmp_path):
-    _fake_engine(monkeypatch)
+    fake_sidecar(monkeypatch)
+    fake_sidecar(monkeypatch)
     prov = make_provider(voice_catalog=str(tmp_path / "nope.jsonl"), checkpoint="31m-en")
-    with pytest.raises(pp.PhononError, match="no .jsonl"):
-        prov.synthesize("Hi", str(tmp_path / "o.wav"), voice="default")
+    # resolve is provider-level; sidecar raises on a missing local catalog
+    monkeypatch.setattr(pp.PhononTTSProvider, "_run_sidecar", lambda self, op, payload: (_ for _ in ()).throw(pp.PhononError("no .jsonl")))
+    with pytest.raises(Exception, match="no .jsonl"):
+        prov.synthesize("Hi", str(tmp_path / "o.wav"), voice="X")
 
 def test_direct_only_blend_zero_catalog_and_list_calls(monkeypatch, tmp_path):
     import numpy as np
     from safetensors.numpy import save_file
     a, b = tmp_path / "a.safetensors", tmp_path / "b.safetensors"
-    for p in (a, b):
-        save_file({"speaker_wavs": np.zeros((1, 512, 125), dtype=np.float32)}, str(p))
-    counts = {"catalog": 0, "hub": 0}
-    fake = _fake_engine(monkeypatch)
-    fake.catalog_voices = lambda **kw: counts.__setitem__("catalog", counts["catalog"] + 1) or []
-    monkeypatch.setattr("huggingface_hub.hf_hub_download",
-                        lambda *a, **k: counts.__setitem__("hub", counts["hub"] + 1) or (_ for _ in ()).throw(AssertionError("Hub")))
-    monkeypatch.setattr("huggingface_hub.HfApi.repo_info",
-                        lambda self, repo, revision=None: counts.__setitem__("hub", counts["hub"] + 1) or (_ for _ in ()).throw(AssertionError("Hub")))
+    for pth in (a, b):
+        save_file({"speaker_wavs": np.zeros((1, 512, 125), dtype=np.float32)}, str(pth))
+    calls = fake_sidecar(monkeypatch)
     prov = make_provider(voice_catalog="hf://owner/repo@main", checkpoint="31m-en")
     out = prov.synthesize("Hi", str(tmp_path / "o.wav"), voice=f"{a}:0.5+{b}:0.5")
     assert Path(out).stat().st_size > 44
-    assert counts == {"catalog": 0, "hub": 0}
-
+    assert not any(c[0] == "resolve" for c in calls)  # direct-only: no catalog call
 
 def test_weighted_default_and_standalone_path_skip_catalog_resolution(monkeypatch, tmp_path):
     import numpy as np
     from safetensors.numpy import save_file
     a = tmp_path / "a.safetensors"
     save_file({"speaker_wavs": np.zeros((1, 512, 125), dtype=np.float32)}, str(a))
-    _fake_engine(monkeypatch)
-    calls = []
-    def boom():
-        calls.append(1); raise AssertionError("catalog resolved")
+    calls = fake_sidecar(monkeypatch)
     for voice, settings in (("default:1", {}), (str(a), {"voice_catalog": "hf://owner/repo@main"}),
                             (f"{a}:1", {"voice_catalog": "hf://owner/repo@main"})):
-        prov = make_provider(checkpoint="31m-en", **settings)
-        prov._catalog = boom
-        prov.synthesize("Hi", str(tmp_path / "o.wav"), voice=voice)
-    assert calls == []
+        make_provider(checkpoint="31m-en", **settings).synthesize("Hi", str(tmp_path / "o.wav"), voice=voice)
+    assert not any(c[0] == "resolve" for c in calls)

@@ -6,10 +6,11 @@ numbers, times, dates and phone numbers aloud, per-profile model/voice/seed sett
 
 ## Install
 
-1. Install the Python API into the Hermes venv (no CLI binary needed):
+1. Build the external sidecar venv (ptts 0.10.0 + numpy + safetensors + huggingface_hub
+   in `~/.hermes/phonon-venv`; nothing is imported inside the Hermes process):
 
    ```bash
-   uv pip install --python ~/.hermes/hermes-agent/.venv/bin/python -r requirements.txt   # ptts 0.10.0 + numpy + safetensors + huggingface_hub
+   hermes phonon install
    ```
 
 2. Put this directory at `~/.hermes/plugins/phonon-tts/` (survives `hermes update`; no git
@@ -137,7 +138,7 @@ embedding, so `cfg_coef` ≠ 1.0 is dropped for blends (same as catalog voices).
 
 ## Tests
 
-Unit tests mock `ptts.TTS` (no live model, no network):
+Unit tests mock the sidecar (no live model, no network):
 
 ```bash
 cd ~/.hermes/plugins/phonon-tts && uv run --with-requirements requirements.txt --with pytest python -m pytest tests/
