@@ -161,7 +161,9 @@ imports and the validator supports it.
 ## Voices
 
 `ptts.catalog_voices()` lists the current catalog (165 voices at the
-ptts-pinned default catalog revision). `tts.voice` or
+ptts-pinned default catalog revision). For a playable reference, see
+[gradium/phonon-voices](https://huggingface.co/gradium/phonon-voices)
+— every voice with an inline sample, voice ID, and locale. `tts.voice` or
 `settings.voice` accepts a catalog **name** (`Zoey`, `Maeve`,
 `Easton`…), a catalog **voice id**, the checkpoint's own `default`
 voice (the default), or a full file path to a `.safetensors` voice
