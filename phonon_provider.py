@@ -334,7 +334,7 @@ class PhononTTSProvider(TTSProvider):
         # against one cwd would be reused for another cwd. Absolute-path
         # resolution is cwd-independent, so cache only absolute forms.
         p = Path(raw)
-        if not p.is_absolute() and (p.suffix.lower() in (".safetensors", ".wav", ".mp3", ".flac", ".ogg") or "/" in raw):
+        if not p.is_absolute() and (p.suffix.lower() in _VOICE_PATHISH or "/" in raw):
             return self._daemon_resolve(raw, self._voice_catalog())  # uncached: resolution depends on cwd
         catalog = self._voice_catalog()
         key = (raw, catalog)

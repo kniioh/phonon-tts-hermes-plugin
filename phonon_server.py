@@ -57,6 +57,13 @@ def parse_voice_string(value):
     return entries
 
 
+def _env_int(name, default):
+    try:
+        return int(os.environ.get(name) or default)
+    except ValueError:
+        return default
+
+
 def _abs(v, cwd=None):
     p = Path(v)
     return str(p if p.is_absolute() else (Path(cwd) / p if cwd else p))
@@ -128,10 +135,7 @@ class Worker:
         # 0 disables eviction (engines stay warm at ~250 MB each). Bad or
         # negative values fall back to 900.
         if idle_evict_seconds is None:
-            try:
-                idle_evict_seconds = int(os.environ.get("PHONON_IDLE_EVICT_SECONDS") or 900)
-            except ValueError:
-                idle_evict_seconds = 900
+            idle_evict_seconds = _env_int("PHONON_IDLE_EVICT_SECONDS", 900)
         self.idle_evict_seconds = idle_evict_seconds if isinstance(idle_evict_seconds, int) and idle_evict_seconds >= 0 else 900
         self._last_used = {}  # ctor-key -> monotonic time of last synth hit
         # LRU resident-engine cap: RSS is per-engine runtime (~426 MB for
@@ -139,10 +143,7 @@ class Worker:
         # the daemon without bound. PHONON_MAX_ENGINES (daemon env) sets
         # it; default 2. An evicted engine reloads on next use (~1 s).
         if max_engines is None:
-            try:
-                max_engines = int(os.environ.get("PHONON_MAX_ENGINES") or 2)
-            except ValueError:
-                max_engines = 2
+            max_engines = _env_int("PHONON_MAX_ENGINES", 2)
         self.max_engines = max(1, max_engines)
         self.engines = OrderedDict()  # ctor-key (conditions excluded) -> ptts.TTS, LRU-first
         # One render lock per engine key: set_conditions is engine-global
@@ -321,26 +322,23 @@ class Worker:
                         ptts.set_num_threads(self._threads)
                         self._threads_set = True
                 tts = self._engine(ctor, key)
-                if "conditions" in ctor:
-                    tts.set_conditions(ctor["conditions"])
-                else:
-                    tts.set_conditions({})
+                tts.set_conditions(ctor.get("conditions", {}))
                 if is_blend:
                     tts.add_voice(Path(voice).stem, voice)
                     kwargs["voice"] = Path(voice).stem
                 else:
                     kwargs["voice"] = voice  # normalized single voice (e.g. Zoey:1 -> Zoey)
                 import numpy as np
-                pcm = np.clip(tts.synth(payload["text"], **kwargs), -1.0, 1.0)
-                pcm = (pcm * 32767).astype("<i2")
+                pcm = (np.clip(tts.synth(payload["text"], **kwargs), -1.0, 1.0) * 32767).astype("<i2")
+                raw = pcm.tobytes()
                 if payload.get("response_format") == "pcm":
-                    return "pcm", pcm.tobytes()
+                    return "pcm", raw
                 buf = io.BytesIO()
                 with wave.open(buf, "wb") as wf:
                     wf.setnchannels(1)
                     wf.setsampwidth(2)
                     wf.setframerate(SAMPLE_RATE)
-                    wf.writeframes(pcm.tobytes())
+                    wf.writeframes(raw)
                 return "wav", buf.getvalue()
         raise PhononError(f"unknown op {op}")
 

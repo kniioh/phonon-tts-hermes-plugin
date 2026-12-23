@@ -114,15 +114,18 @@ def _validate_jsonl(jsonl: Path) -> None:
         raise BlendError(f"malformed voice catalog {jsonl}: no JSON entries")
 
 
+def _entry_keys(entry: dict) -> list[str]:
+    return [str(k) for k in (entry.get("name"), entry.get("voice_id")) if k]
+
+
 def _catalog_index(root: Path, *, strict: bool = False) -> dict[str, Path]:
     """Map name and voice_id -> .safetensors path for every JSONL under ``root``."""
     index: dict[str, Path] = {}
     for jsonl in _jsonl_files(root):
         for entry, dest in _entries(jsonl, strict=strict):
             if dest.is_file():
-                for key in (entry.get("name"), entry.get("voice_id")):
-                    if key:
-                        index[str(key)] = dest
+                for key in _entry_keys(entry):
+                    index[key] = dest
     return index
 
 
@@ -214,9 +217,7 @@ class Catalog:
         for root in self.roots:
             for jsonl in _jsonl_files(root):
                 for entry, _dest in _entries(jsonl, strict=self.is_local):
-                    for key in (entry.get("name"), entry.get("voice_id")):
-                        if key:
-                            names.add(str(key))
+                    names.update(_entry_keys(entry))
         return names
 
     @property
@@ -247,14 +248,17 @@ class Catalog:
                          f"not in any phonon-voices catalog (voices.jsonl)")
 
 
+def _validate_files(files) -> None:
+    for f in files:
+        _validate_jsonl(f)
+
+
 def resolve_catalog(voice_catalog: str | None = None, *,
                     catalog_roots: Iterable[Path] | None = None) -> Catalog:
     """Resolve a catalog ONCE. HF: one sha for every lookup. Local: Hub-free."""
     if catalog_roots is not None:
         roots = list(catalog_roots)  # materialize once: generators are single-use
-        for root in roots:
-            for f in _jsonl_files(Path(root)):
-                _validate_jsonl(f)
+        _validate_files(f for root in roots for f in _jsonl_files(Path(root)))
         return Catalog(roots=roots)
     raw = (voice_catalog or "").strip()
     if not raw:
@@ -270,8 +274,7 @@ def resolve_catalog(voice_catalog: str | None = None, *,
     files = _jsonl_files(path)
     if not files:
         raise BlendError(f"local voice catalog {raw!r} has no .jsonl file")
-    for f in files:
-        _validate_jsonl(f)
+    _validate_files(files)
     return Catalog(roots=[path])
 
 
