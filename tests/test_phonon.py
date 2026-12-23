@@ -785,3 +785,58 @@ def test_f2_list_voices_failure_not_cached(monkeypatch):
     monkeypatch.setattr(prov, "_run_sidecar", run)
     assert prov.list_voices() == [] and prov._voice_cache is None
     assert prov.list_voices() == [{"id": "a"}] and n["c"] == 2
+
+# ---- correction round 1 (re-review 43422f9) ----
+def test_f1_poll_failure_times_out_not_blocking(monkeypatch, tmp_path):
+    # F1 blocker: select() ValueError (FD>=1024) fell back to blocking readline.
+    # poll() failure must raise PhononError (retire/timeout), never block.
+    import os, select as _select
+    prov, procs, spawn = _pipe_provider(monkeypatch, tmp_path, None)
+    class BadPoll:
+        def register(self, *a, **k): raise OSError("bad fd")
+        def poll(self, *a, **k): return [(1, _select.POLLIN)]
+    monkeypatch.setattr(_select, "poll", lambda: BadPoll())
+    spawn()  # writer never writes; old code would block in readline forever
+    with pytest.raises(pp.PhononError, match="timed out"):
+        prov._read_frame(procs[0].stdout, "synth")
+
+def test_f1_invalid_utf8_retires_and_retries(monkeypatch, tmp_path):
+    # F1 blocker: decode(..., "replace") accepted corrupt bytes. Strict decode
+    # must retire the worker and retry on a fresh one.
+    import os
+    prov, procs, spawn = _pipe_provider(monkeypatch, tmp_path, None)
+    os.write(spawn().w, b'{"ok": true, "result": {"path": "x\xff"}}\n')
+    assert prov._run_sidecar("synth", {}) == {"path": "x"}
+    assert procs[0].terminated and prov._worker is procs[1]
+
+def test_f2_forced_interleaving_resolve_release(monkeypatch):
+    # F2 blocker: release() between generation check and publish left a stale
+    # entry. Threaded: transport blocks, release() lands, then publish runs.
+    import threading
+    prov = make_provider()
+    entered, go = threading.Event(), threading.Event()
+    def run(op, payload):
+        entered.set(); go.wait(5)
+        return {"voice": "v", "is_blend": False, "forward": None}
+    monkeypatch.setattr(prov, "_run_sidecar", run)
+    result = {}
+    t = threading.Thread(target=lambda: result.setdefault("r", prov._sidecar_resolve("v")))
+    t.start(); assert entered.wait(5)
+    prov.release()  # forced interleaving: mid-transport
+    go.set(); t.join(5)
+    assert result["r"] == ("v", False, None) and prov._resolve_cache == {}
+
+def test_f2_forced_interleaving_list_voices_release(monkeypatch):
+    import threading
+    prov = make_provider()
+    entered, go = threading.Event(), threading.Event()
+    def run(op, payload):
+        entered.set(); go.wait(5)
+        return {"entries": [{"id": "a"}]}
+    monkeypatch.setattr(prov, "_run_sidecar", run)
+    result = {}
+    t = threading.Thread(target=lambda: result.setdefault("r", prov.list_voices()))
+    t.start(); assert entered.wait(5)
+    prov.release()
+    go.set(); t.join(5)
+    assert result["r"] == [{"id": "a"}] and prov._voice_cache is None
