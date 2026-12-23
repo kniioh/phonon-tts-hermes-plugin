@@ -241,8 +241,10 @@ class PhononTTSProvider(TTSProvider):
         direct_only = bool(entries) and len(entries) > 1 and all(
             str(e["voice"]).endswith(".safetensors") and Path(str(e["voice"])).is_file()
             for e in entries)
-        single_named = (entries is None or len(entries) == 1) and not _voice_pathish(raw) and raw != DEFAULT_VOICE
-        cat = self._catalog() if not direct_only and (self._voice_catalog() or single_named) else None
+        parsed_name = str(entries[0]["voice"]) if entries and len(entries) == 1 else raw
+        single_named = (entries is None or len(entries) == 1) and not _voice_pathish(parsed_name) and parsed_name != DEFAULT_VOICE
+        direct_single = parsed_name.endswith(".safetensors") and Path(parsed_name).is_file()
+        cat = self._catalog() if not direct_only and not direct_single and (self._voice_catalog() or single_named) else None
         if "+" not in raw and ":" not in raw:
             return self._voice(raw, catalog=cat), False, cat
         if entries is None:

@@ -170,6 +170,7 @@ def install_fake_tts(monkeypatch, fail=False):
 
 def test_synthesize_writes_wav_and_forces_extension(tmp_path, monkeypatch):
     prov = catalog_provider(CATALOG)
+    prov._catalog = lambda: None  # no Hub manifest fetch for the single_named path
     install_fake_tts(monkeypatch)
     written = prov.synthesize("Hello world", str(tmp_path / "reply.mp3"), voice="Zoey")
     assert written == str(tmp_path / "reply.wav")
@@ -613,3 +614,20 @@ def test_direct_only_blend_zero_catalog_and_list_calls(monkeypatch, tmp_path):
     out = prov.synthesize("Hi", str(tmp_path / "o.wav"), voice=f"{a}:0.5+{b}:0.5")
     assert Path(out).stat().st_size > 44
     assert counts == {"catalog": 0, "hub": 0}
+
+
+def test_weighted_default_and_standalone_path_skip_catalog_resolution(monkeypatch, tmp_path):
+    import numpy as np
+    from safetensors.numpy import save_file
+    a = tmp_path / "a.safetensors"
+    save_file({"speaker_wavs": np.zeros((1, 512, 125), dtype=np.float32)}, str(a))
+    _fake_engine(monkeypatch)
+    calls = []
+    def boom():
+        calls.append(1); raise AssertionError("catalog resolved")
+    for voice, settings in (("default:1", {}), (str(a), {"voice_catalog": "hf://owner/repo@main"}),
+                            (f"{a}:1", {"voice_catalog": "hf://owner/repo@main"})):
+        prov = make_provider(checkpoint="31m-en", **settings)
+        prov._catalog = boom
+        prov.synthesize("Hi", str(tmp_path / "o.wav"), voice=voice)
+    assert calls == []
