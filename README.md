@@ -163,7 +163,7 @@ sentence renders byte-differently with `all` vs `default` vs `none`
 
 | Key | Default | What it does |
 |---|---|---|
-| `checkpoint` | `hf://gradium/phonon-31m-en` | Which model to use. Short names like `31m-en`, `40m-fr`, or any `hf://owner/name[@rev]` repo or local folder. Called `checkpoint` because Hermes reserves the key `model`. |
+| `checkpoint` | `31m-en` | Which model to use. Short names like `31m-en`, `40m-fr`, or any `hf://owner/name[@rev]` repo or local folder. Called `checkpoint` because Hermes reserves the key `model`. |
 | `voice` | `default` | Which voice (see **Voices**). |
 | `rewrites` | `all` | How text is tidied before speaking (see **Rewrites**). |
 | `speed` | `1.0` | How fast to speak. A nudge, not a clock — see **Speed**. Per-reply `tts.speed` wins. |
