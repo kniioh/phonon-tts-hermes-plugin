@@ -231,8 +231,8 @@ class PhononTTSProvider(TTSProvider):
         return result["voice"], bool(result["is_blend"]), result.get("forward")
 
     def _daemon_voices(self, key: str) -> list[dict[str, Any]]:
-        query = urllib.parse.urlencode({"voice_catalog": key}) if key else ""
-        return self._request("GET", f"/v1/voices?{query}").get("entries", [])
+        path = f"/v1/voices?{urllib.parse.urlencode({'voice_catalog': key})}" if key else "/v1/voices"
+        return self._request("GET", path).get("entries", [])
 
     def _post_speech(self, payload: dict) -> bytes:
         return self._request("POST", "/v1/audio/speech", payload, raw=True)

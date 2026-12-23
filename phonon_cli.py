@@ -13,7 +13,8 @@ Setting = Callable[[str, Any], Any]
 
 
 def prune_settings(setting: Setting) -> tuple[bool, int]:
-    enabled = setting("prune_caches", False) is True or str(setting("prune_caches", False)).lower() == "true"
+    raw_enabled = setting("prune_caches", False)
+    enabled = raw_enabled is True or str(raw_enabled).lower() == "true"
     try:
         max_age = int(setting("prune_caches_max_age_days", prune.DEFAULT_MAX_AGE_DAYS))
     except (TypeError, ValueError):
