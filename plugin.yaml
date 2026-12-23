@@ -25,7 +25,7 @@ config_schema:
     type: str
     default: default
     label: Voice
-    description: "Voice to speak in. Default: default (the model's voice). Options: catalog name or voice id, a .safetensors file, a ~10 s audio file to clone, or a blend like Brooklyn:0.7+Zoey:0.3 (weights sum to 1; Brooklyn+Zoey = 50/50). tts.voice, when set, wins."
+    description: "Voice to speak in. Default: default (the model's voice). Options: catalog name or voice id, a full file path to a .safetensors voice or a ~10 s audio file (.wav, .mp3, .flac, .ogg) to clone, or a blend like Brooklyn:0.7+Zoey:0.3 (weights sum to 1; Brooklyn+Zoey = 50/50). tts.voice, when set, wins."
   rewrites:
     type: str
     default: all

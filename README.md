@@ -139,8 +139,10 @@ imports and the validator supports it.
 ptts-pinned default catalog revision). `tts.voice` or
 `settings.voice` accepts a catalog **name** (`Zoey`, `Maeve`,
 `Easton`…), a catalog **voice id**, the checkpoint's own `default`
-voice (the default), or a path to a `.safetensors` voice or a ~10 s
-audio file to clone. An unknown name fails loudly with the catalog
+voice (the default), or a full file path to a `.safetensors` voice
+or a ~10 s audio file (`.wav`, `.mp3`, `.flac`, `.ogg`) to clone.
+Bare filenames do not resolve — use an absolute or relative path
+that exists on disk. An unknown name fails loudly with the catalog
 count instead of silently falling back:
 
 ```
@@ -165,7 +167,7 @@ cosmetic: the same sentence renders byte-differently with `all` vs
 | Key | Default | What it does |
 |---|---|---|
 | `checkpoint` | `31m-en` | Which model to use. Short names like `31m-en`, `40m-fr`, or any `hf://owner/name[@rev]` repo or local folder. Called `checkpoint` because Hermes reserves the key `model`. |
-| `voice` | `default` | Which voice (see **Voices**). |
+| `voice` | `default` | Which voice (see **Voices**). A file path must be full: `/path/to/voice.wav` (`.safetensors`, `.wav`, `.mp3`, `.flac`, `.ogg`). |
 | `rewrites` | `all` | How text is tidied before speaking (see **Rewrites**). |
 | `speed` | `1.0` | How fast to speak. A nudge, not a clock — see **Speed**. Per-reply `tts.speed` wins. |
 | `temperature` | `0.3` | How steady vs expressive. Lower = steadier, higher = more expressive. |
