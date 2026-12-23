@@ -93,6 +93,24 @@ def _entries(jsonl: Path, *, strict: bool = False) -> list[tuple[dict, Path]]:
     return out
 
 
+def _validate_jsonl(jsonl: Path) -> None:
+    """Raise BlendError unless every JSON value in ``jsonl`` parses and >=1 exists."""
+    text = jsonl.read_text()
+    dec, i, count = json.JSONDecoder(), 0, 0
+    while i < len(text):
+        while i < len(text) and text[i] in " \t\r\n,":
+            i += 1
+        if i >= len(text):
+            break
+        try:
+            _v, i = dec.raw_decode(text, i)
+        except json.JSONDecodeError as exc:
+            raise BlendError(f"malformed voice catalog {jsonl}: {exc}") from exc
+        count += 1
+    if not count:
+        raise BlendError(f"malformed voice catalog {jsonl}: no JSON entries")
+
+
 def _catalog_index(root: Path, *, strict: bool = False) -> dict[str, Path]:
     """Map name and voice_id -> .safetensors path for every JSONL under ``root``."""
     index: dict[str, Path] = {}
@@ -238,10 +256,15 @@ def resolve_catalog(voice_catalog: str | None = None, *,
     if raw.startswith("hf://"):
         repo, rev = _parse_hf(raw)
         sha = resolve_rev(repo, rev)
-        return Catalog(roots=[_hf_root(repo, sha)], repo=repo, sha=sha)
+        root = _hf_root(repo, sha)
+        _validate_jsonl(root / "voices.jsonl")
+        return Catalog(roots=[root], repo=repo, sha=sha)
     path = Path(raw).expanduser()
-    if not _jsonl_files(path):
+    files = _jsonl_files(path)
+    if not files:
         raise BlendError(f"local voice catalog {raw!r} has no .jsonl file")
+    for f in files:
+        _validate_jsonl(f)
     return Catalog(roots=[path])
 
 

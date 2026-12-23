@@ -283,30 +283,54 @@ class PhononTTSProvider(TTSProvider):
         return result["voice"], bool(result["is_blend"]), result.get("forward")
 
     def _run_sidecar(self, op: str, payload: dict) -> dict:
-        """One request to the long-lived worker (restarted on failure)."""
+        """One request to the long-lived worker.
+
+        Broken-worker failures (EOF/BrokenPipe) retry once on a fresh worker.
+        A valid ``ok:false`` application reply is NOT retried: the healthy
+        worker is kept and the caller sees the error (no A->B catalog replay).
+        stderr is drained on a daemon thread so a chatty worker cannot fill
+        the pipe and deadlock stdout.
+        """
         py = venv_python()
         if not py.is_file():
             raise PhononError(f"phonon sidecar venv missing: run `hermes phonon install` ({py})")
         with self._worker_lock:
             for attempt in range(2):
+                stderr_tail: list[str] = []
+                app_error = False
                 try:
                     if self._worker is None or self._worker.poll() is not None:
                         self._worker = subprocess.Popen(
                             [str(py), str(sidecar_script()), "--worker"],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True)
+                        def _drain() -> None:
+                            try:
+                                for line in self._worker.stderr:  # type: ignore[union-attr]
+                                    stderr_tail.append(line.rstrip())
+                                    del stderr_tail[:-20]
+                            except Exception:
+                                pass
+                        threading.Thread(target=_drain, name="phonon-stderr", daemon=True).start()
                     self._worker.stdin.write(json.dumps({"op": op, "payload": payload}) + "\n")
                     self._worker.stdin.flush()
                     line = self._worker.stdout.readline()
-                    if not line:
-                        raise PhononError(self._worker.stderr.read().strip() or f"sidecar {op} failed")
+                    if not line:  # broken worker: retry once below
+                        raise PhononError("\n".join(stderr_tail[-5:]).strip() or f"sidecar {op} failed")
                     resp = json.loads(line)
                     if not resp.get("ok"):
+                        app_error = True  # healthy worker: do not retry / restart
                         raise PhononError(resp.get("error") or f"sidecar {op} failed")
                     return resp["result"]
                 except PhononError:
-                    if attempt: raise
+                    if app_error or attempt:
+                        raise
                     self._worker = None
+                except (BrokenPipeError, ValueError, OSError):
+                    if attempt:
+                        raise PhononError(f"sidecar {op} failed")
+                    self._worker = None
+            raise PhononError(f"sidecar {op} failed")
 
     def _cfg_coef(self, voice: str, *, precomputed: bool = False) -> Optional[float]:
         """Only forwarded when configured (0/empty = leave ptts' own default). ptts 0.10.0
@@ -429,9 +453,20 @@ class PhononTTSProvider(TTSProvider):
         is_blend = bool(entries and len(entries) > 1)
         ctor, kwargs = self.synth_kwargs(voice=raw_voice, model=model, speed=speed,
                                          precomputed=is_blend, _catalog_resolved=True)
+        # Pin once: resolve voice + catalog (mutable @main -> sha) before synth,
+        # so an app-error retry/replay reuses the same identity.
+        catalog_value = self._voice_catalog()
+        try:
+            resolved_voice, _is_blend, forward = self._resolve_voice(raw_voice)
+        except PhononError:
+            resolved_voice, forward = raw_voice, None
+        if forward:
+            catalog_value = forward
+        if not is_blend and resolved_voice != raw_voice:
+            kwargs["voice"] = resolved_voice
         payload = {"text": text, "output": str(path), "ctor": ctor, "kwargs": kwargs,
-                   "voice": raw_voice, "is_blend": is_blend,
-                   "voice_catalog": self._voice_catalog(), "threads": self._threads()}
+                   "voice": raw_voice if is_blend else resolved_voice, "is_blend": is_blend,
+                   "voice_catalog": catalog_value, "threads": self._threads()}
         try:
             result = self._run_sidecar("synth", payload)
         except PhononError as exc:
@@ -445,6 +480,21 @@ class PhononTTSProvider(TTSProvider):
         if Path(result["path"]).stat().st_size <= 44:
             raise PhononError("ptts produced no audio")
         return result["path"]
+
+    def release(self) -> None:
+        """Last lease released: kill the long-lived sidecar worker (and engines)."""
+        with self._worker_lock:
+            worker, self._worker = self._worker, None
+        if worker is None or worker.poll() is not None:
+            return
+        try:
+            worker.terminate()
+            worker.wait(timeout=5)
+        except Exception:
+            try: worker.kill()
+            except Exception: pass
+            try: worker.wait(timeout=5)
+            except Exception: pass
 
     def warm(self) -> None:
         """Pre-materialize the model/voice caches in the background so the first reply does not

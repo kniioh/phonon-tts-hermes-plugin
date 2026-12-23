@@ -71,8 +71,9 @@ class Worker:
         key = json.dumps({k: v for k, v in ctor.items() if k != "conditions"}, sort_keys=True)
         if key not in self.engines:
             import ptts
-            model = ctor.pop("model"); conditions = ctor.pop("conditions", None)
-            tts = ptts.TTS(model, **ctor)
+            work = dict(ctor)  # never mutate caller's ctor: conditions must survive for set_conditions
+            model = work.pop("model"); work.pop("conditions", None)
+            tts = ptts.TTS(model, **work)
             if os.environ.get("PHONON_TRACE"): print(f"engine {id(tts)}", file=sys.stderr, flush=True)
             self.engines[key] = tts
         return self.engines[key]
@@ -106,6 +107,8 @@ class Worker:
             else: tts.set_conditions({})
             if is_blend:
                 tts.add_voice(Path(voice).stem, voice); kwargs["voice"] = Path(voice).stem
+            else:
+                kwargs["voice"] = voice  # normalized single voice (e.g. Zoey:1 -> Zoey)
             import numpy as np
             pcm = np.clip(tts.synth(payload["text"], **kwargs), -1.0, 1.0)
             pcm = (pcm * 32767).astype("<i2")

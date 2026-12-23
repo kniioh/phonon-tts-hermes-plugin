@@ -553,3 +553,52 @@ def test_weighted_default_and_standalone_path_skip_catalog_resolution(monkeypatc
                             (f"{a}:1", {"voice_catalog": "hf://owner/repo@main"})):
         make_provider(checkpoint="31m-en", **settings).synthesize("Hi", str(tmp_path / "o.wav"), voice=voice)
     assert not any(c[0] == "resolve" for c in calls)
+
+# ---- correction round 2 ---------------------------------------------------------------------
+def test_engine_ctor_does_not_mutate_conditions(monkeypatch):
+    import sys, types
+    import sidecar
+    seen = {}
+    class FakeTTS:
+        def __init__(self, model, **kw): seen.update(kw)
+    m = types.ModuleType("ptts"); m.TTS = FakeTTS
+    monkeypatch.setitem(sys.modules, "ptts", m)
+    ctor = {"model": "m", "conditions": {"duration_delta": -0.333}}
+    sidecar.Worker()._engine(ctor)
+    assert ctor["conditions"] == {"duration_delta": -0.333}
+    assert "conditions" not in seen
+
+def test_weighted_single_voice_normalized_in_synth(monkeypatch, tmp_path):
+    import sys, types, numpy as np
+    import sidecar
+    got = {}
+    class FakeTTS:
+        def __init__(self, model, **kw): pass
+        def set_conditions(self, c): got["conditions"] = c
+        def synth(self, text, **kw): got["kwargs"] = kw; return np.zeros(10, dtype=np.float32)
+    m = types.ModuleType("ptts"); m.TTS = FakeTTS; m.set_num_threads = lambda n: None
+    monkeypatch.setitem(sys.modules, "ptts", m)
+    # Stub _resolve to exercise handle's kwargs assignment for a weighted single.
+    monkeypatch.setattr(sidecar, "_resolve", lambda voice, cat: ("Zoey", False, None))
+    sidecar.Worker().handle("synth", {"text": "Hi", "output": str(tmp_path / "o.wav"),
+        "ctor": {"model": "m", "conditions": {"duration_delta": -0.333}},
+        "kwargs": {"voice": "Zoey:1"}, "voice": "Zoey:1", "is_blend": False})
+    assert got["kwargs"]["voice"] == "Zoey"
+    assert got["conditions"] == {"duration_delta": -0.333}
+
+def test_malformed_explicit_local_catalog_fails(tmp_path):
+    from blend import resolve_catalog, BlendError
+    f = tmp_path / "malformed.jsonl"; f.write_text("not valid JSON")
+    with pytest.raises(BlendError, match="malformed"):
+        resolve_catalog(str(f))
+
+def test_release_kills_worker():
+    prov = make_provider()
+    class FakeProc:
+        def __init__(self): self.killed = False
+        def poll(self): return None
+        def terminate(self): self.killed = True
+        def wait(self, timeout=None): return 0
+    fake = FakeProc(); prov._worker = fake
+    prov.release()
+    assert fake.killed and prov._worker is None
