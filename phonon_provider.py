@@ -334,18 +334,26 @@ class PhononTTSProvider(TTSProvider):
                     if not line:  # broken worker: retry once below
                         raise PhononError("\n".join(stderr_tail[-5:]).strip() or f"sidecar {op} failed")
                     resp = json.loads(line)
-                    if not resp.get("ok"):
+                    if not isinstance(resp, dict) or not isinstance(resp.get("ok"), bool):
+                        raise ValueError(f"sidecar {op}: malformed envelope {resp!r}")
+                    if not resp["ok"]:
+                        if not isinstance(resp.get("error"), str) or not resp["error"]:
+                            raise ValueError(f"sidecar {op}: malformed error envelope {resp!r}")
                         app_error = True  # healthy worker: do not retry / restart
-                        raise PhononError(resp.get("error") or f"sidecar {op} failed")
+                        raise PhononError(resp["error"])
+                    if not isinstance(resp.get("result"), dict):
+                        raise ValueError(f"sidecar {op}: malformed result envelope {resp!r}")
                     return resp["result"]
                 except PhononError:
-                    if app_error or attempt:
+                    if app_error:
                         raise
-                    self._retire_worker()
+                    self._retire_worker()  # retire even on last attempt
+                    if attempt:
+                        raise
                 except (BrokenPipeError, ValueError, OSError):
+                    self._retire_worker()  # retire even on last attempt
                     if attempt:
                         raise PhononError(f"sidecar {op} failed")
-                    self._retire_worker()
             raise PhononError(f"sidecar {op} failed")
 
     def _cfg_coef(self, voice: str, *, precomputed: bool = False) -> Optional[float]:

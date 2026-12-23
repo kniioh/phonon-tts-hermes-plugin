@@ -257,10 +257,11 @@ def resolve_catalog(voice_catalog: str | None = None, *,
                     catalog_roots: Iterable[Path] | None = None) -> Catalog:
     """Resolve a catalog ONCE. HF: one sha for every lookup. Local: Hub-free."""
     if catalog_roots is not None:
-        for root in catalog_roots:
+        roots = list(catalog_roots)  # materialize once: generators are single-use
+        for root in roots:
             for f in _jsonl_files(Path(root)):
                 _validate_jsonl(f)
-        return Catalog(roots=list(catalog_roots))
+        return Catalog(roots=roots)
     raw = (voice_catalog or "").strip()
     if not raw:
         import ptts

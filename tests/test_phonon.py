@@ -639,6 +639,49 @@ def test_malformed_protocol_line_retires_old_worker(monkeypatch, tmp_path):
     assert prov._run_sidecar("synth", {}) == {"path": "x"}
     assert procs[0].terminated and not procs[1].terminated and prov._worker is procs[1]
 
+def test_catalog_roots_generator_not_consumed_by_validation(tmp_path):
+    from blend import resolve_voice
+    d = tmp_path / "cat"; (d / "voices").mkdir(parents=True)
+    (d / "voices" / "x.safetensors").write_bytes(b"x")
+    (d / "voices.jsonl").write_text('{"name": "CustomOnly", "filename": "voices/x.safetensors"}\n')
+    gen = (p for p in [d])  # single-use: validation must not exhaust it
+    assert resolve_voice("CustomOnly", catalog_roots=gen) == d / "voices" / "x.safetensors"
+
+def _fake_worker_provider(monkeypatch, tmp_path, lines):
+    import io, subprocess
+    prov = make_provider()
+    monkeypatch.setattr(pp, "venv_python", lambda: tmp_path / "python")
+    (tmp_path / "python").write_text("#!/bin/sh\n"); (tmp_path / "python").chmod(0o755)
+    class FakeProc:
+        def __init__(self, n):
+            self.n = n; self.terminated = False
+            self.stdin = io.StringIO(); self.stdout = io.StringIO(lines[n])
+            self.stderr = io.StringIO()
+        def poll(self): return None if not self.terminated else 0
+        def terminate(self): self.terminated = True
+        def wait(self, timeout=None): return 0
+    procs = []
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: (procs.append(FakeProc(len(procs))) or procs[-1]))
+    return prov, procs
+
+@pytest.mark.parametrize("bad", ["null\n", "{}\n", '{"ok": true}\n', '{"ok": false}\n', '{"ok": false, "error": 1}\n'])
+def test_malformed_envelope_retires_and_retries(monkeypatch, tmp_path, bad):
+    prov, procs = _fake_worker_provider(monkeypatch, tmp_path, [bad, '{"ok": true, "result": {"path": "x"}}\n'])
+    assert prov._run_sidecar("synth", {}) == {"path": "x"}
+    assert procs[0].terminated and not procs[1].terminated and prov._worker is procs[1]
+
+def test_double_malformed_line_retires_replacement(monkeypatch, tmp_path):
+    prov, procs = _fake_worker_provider(monkeypatch, tmp_path, ["junk\n", "junk\n"])
+    with pytest.raises(pp.PhononError):
+        prov._run_sidecar("synth", {})
+    assert all(p.terminated for p in procs) and prov._worker is None
+
+def test_valid_ok_false_not_retried(monkeypatch, tmp_path):
+    prov, procs = _fake_worker_provider(monkeypatch, tmp_path, ['{"ok": false, "error": "boom"}\n'])
+    with pytest.raises(pp.PhononError, match="boom"):
+        prov._run_sidecar("synth", {})
+    assert len(procs) == 1 and not procs[0].terminated and prov._worker is procs[0]
+
 def test_release_kills_worker():
     prov = make_provider()
     class FakeProc:
