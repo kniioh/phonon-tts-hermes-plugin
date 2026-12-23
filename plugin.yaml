@@ -81,3 +81,13 @@ config_schema:
     default: false
     label: Voice-bubble delivery
     description: "Opt in so the gateway converts renders to Opus for native voice bubbles (Telegram et al.) instead of attaching plain audio."
+  port:
+    type: int
+    default: 8771
+    label: Daemon port
+    description: "Loopback port of the always-on Phonon daemon (`hermes phonon install`). Must match the installed service; changing it requires reinstalling the service."
+  service_dir:
+    type: str
+    default: ""
+    label: Daemon service directory
+    description: "Directory holding the daemon venv, server copy and HF cache. Empty = the shared default (~/Library/Application Support/hermes-phonon-tts on macOS, ~/.local/share/hermes-phonon-tts on Linux)."

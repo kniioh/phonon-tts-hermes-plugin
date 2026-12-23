@@ -1,0 +1,250 @@
+"""Phonon daemon server — runs ONLY in the phonon service venv (never Hermes').
+
+One long-lived ``Worker`` caches one ``ptts.TTS`` engine per constructor
+settings (ctor minus ``conditions``) and reuses it across requests; only
+``set_conditions``/``synth`` change per render. Served on the loopback
+interface as JSON/bytes HTTP:
+
+    GET  /health                    {"ok": true, "sample_rate": 24000}
+    GET  /v1/voices?voice_catalog=  {"entries": [...]}
+    POST /v1/resolve                {"voice", "voice_catalog"} -> {"voice", "is_blend", "forward"}
+    POST /v1/audio/speech           {"text", "voice", "ctor", "kwargs", "voice_catalog",
+                                     "threads", "response_format": "wav"|"pcm"} -> WAV bytes / raw PCM
+
+All ptts/numpy/safetensors/huggingface_hub imports live here and in blend.py.
+"""
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import logging
+import os
+import sys
+import threading
+import wave
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from blend import BlendError, blend_voices, effective_voice_catalog, resolve_catalog  # noqa: E402
+
+SAMPLE_RATE = 24000
+MAX_BODY_BYTES = 1024 * 1024
+log = logging.getLogger("phonon_server")
+
+
+class PhononError(RuntimeError):
+    pass
+
+
+def parse_voice_string(value):
+    entries = []
+    for part in value.split("+"):
+        part = part.strip()
+        if not part:
+            continue
+        name, _, weight = part.partition(":")
+        entries.append({"voice": name.strip(), "weight": float(weight) if weight.strip() else 1.0})
+    if not entries:
+        raise PhononError(f"empty voice string {value!r}")
+    return entries
+
+
+def _is_direct(entry):
+    return str(entry["voice"]).endswith(".safetensors") and Path(str(entry["voice"])).is_file()
+
+
+def _resolve(voice, voice_catalog):
+    """-> (voice_arg, is_blend, forward_catalog)
+
+    The single effective catalog is ``voice_catalog`` (the provider's one
+    setting, forwarded in every payload). It is validated before any work
+    whenever it is explicit — even for ``default`` and single named voices.
+    Direct ``.safetensors`` paths never touch the catalog.
+    """
+    if "+" in voice or ":" in voice:
+        entries = parse_voice_string(voice)
+        if len(entries) > 1:
+            if all(_is_direct(e) for e in entries):
+                return str(blend_voices(entries)), True, None
+            cat = resolve_catalog(voice_catalog)
+            return str(blend_voices(entries, catalog=cat)), True, cat.forward
+        voice = str(entries[0]["voice"])
+    if voice.endswith(".safetensors") and Path(voice).is_file():
+        return voice, False, None
+    if voice_catalog:
+        cat = resolve_catalog(voice_catalog)  # raises on missing/invalid explicit catalog
+        if voice != "default" and not voice.endswith((".safetensors", ".wav", ".mp3", ".flac", ".ogg")) and "/" not in voice:
+            names = cat.manifest if cat.repo else set(cat.index)
+            if voice not in names:
+                raise PhononError(f"unknown Phonon voice {voice!r}: not in pinned catalog {cat.pinned or cat.forward!r}")
+        return voice, False, cat.forward
+    if voice == "default":
+        return voice, False, None
+    cat = resolve_catalog(None)  # ptts pinned default
+    if cat.repo:
+        if voice not in cat.manifest and not voice.endswith((".safetensors", ".wav", ".mp3", ".flac", ".ogg")) and "/" not in voice:
+            raise PhononError(f"unknown Phonon voice {voice!r}: not in pinned catalog {cat.pinned}")
+    elif voice not in cat.index and not voice.endswith((".safetensors", ".wav", ".mp3", ".flac", ".ogg")) and "/" not in voice:
+        raise PhononError(f"unknown Phonon voice {voice!r}: not in local catalog")
+    return voice, False, cat.forward
+
+
+class Worker:
+    def __init__(self):
+        self.engines = {}  # ctor-key (conditions excluded) -> ptts.TTS
+        self.lock = threading.Lock()  # inference is not re-entrant; serialize renders
+
+    def _engine(self, ctor):
+        key = json.dumps({k: v for k, v in ctor.items() if k != "conditions"}, sort_keys=True)
+        if key not in self.engines:
+            import ptts
+            work = dict(ctor)  # never mutate caller's ctor: conditions must survive for set_conditions
+            model = work.pop("model")
+            work.pop("conditions", None)
+            tts = ptts.TTS(model, **work)
+            if os.environ.get("PHONON_TRACE"):
+                print(f"engine {id(tts)}", file=sys.stderr, flush=True)
+            self.engines[key] = tts
+        return self.engines[key]
+
+    def handle(self, op, payload):
+        """-> ("json", dict) | ("wav", bytes) | ("pcm", bytes)"""
+        import ptts
+        if op == "voices":
+            key = payload.get("voice_catalog") or ""
+            if key:
+                pinned = effective_voice_catalog(key)  # fatal if invalid: no fallback
+                raw = ptts.catalog_voices(catalog=pinned)
+            else:
+                try:
+                    raw = ptts.catalog_voices(catalog=ptts.DEFAULT_VOICE_CATALOG)
+                except TypeError:
+                    raw = ptts.catalog_voices()
+            return "json", {"entries": [{"id": v["name"], "display": v["name"], "language": v.get("language"),
+                                         "voice_id": v.get("voice_id"), "description": v.get("description")} for v in raw]}
+        if op == "resolve":
+            voice, is_blend, forward = _resolve(payload["voice"], payload.get("voice_catalog") or None)
+            return "json", {"voice": voice, "is_blend": is_blend, "forward": forward}
+        if op == "synth":
+            with self.lock:
+                voice, is_blend, forward = _resolve(payload["voice"], payload.get("voice_catalog") or None)
+                ctor = dict(payload["ctor"])
+                kwargs = dict(payload["kwargs"])
+                if forward and "voice_catalog" not in ctor:
+                    ctor["voice_catalog"] = forward
+                if payload.get("threads"):
+                    ptts.set_num_threads(payload["threads"])
+                tts = self._engine(ctor)
+                if "conditions" in ctor:
+                    tts.set_conditions(ctor["conditions"])
+                else:
+                    tts.set_conditions({})
+                if is_blend:
+                    tts.add_voice(Path(voice).stem, voice)
+                    kwargs["voice"] = Path(voice).stem
+                else:
+                    kwargs["voice"] = voice  # normalized single voice (e.g. Zoey:1 -> Zoey)
+                import numpy as np
+                pcm = np.clip(tts.synth(payload["text"], **kwargs), -1.0, 1.0)
+                pcm = (pcm * 32767).astype("<i2")
+                if payload.get("response_format") == "pcm":
+                    return "pcm", pcm.tobytes()
+                buf = io.BytesIO()
+                with wave.open(buf, "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(SAMPLE_RATE)
+                    wf.writeframes(pcm.tobytes())
+                return "wav", buf.getvalue()
+        raise PhononError(f"unknown op {op}")
+
+
+class Handler(BaseHTTPRequestHandler):
+    worker: Worker  # set by serve()
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):  # keep the service log to real errors
+        log.debug("%s - %s", self.address_string(), fmt % args)
+
+    def _send(self, status, body, content_type):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_json(self, status, obj):
+        self._send(status, json.dumps(obj).encode(), "application/json")
+
+    def _read_json(self):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            raise PhononError("bad Content-Length")
+        if length <= 0 or length > MAX_BODY_BYTES:
+            raise PhononError("request body missing or too large")
+        try:
+            return json.loads(self.rfile.read(length))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise PhononError("request body is not valid JSON") from exc
+
+    def do_GET(self):
+        try:
+            parsed = urlparse(self.path)
+            if parsed.path == "/health":
+                return self._send_json(HTTPStatus.OK, {"ok": True, "sample_rate": SAMPLE_RATE})
+            if parsed.path == "/v1/voices":
+                query = parse_qs(parsed.query)
+                _, result = self.worker.handle("voices", {"voice_catalog": query.get("voice_catalog", [""])[0]})
+                return self._send_json(HTTPStatus.OK, result)
+            return self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+        except Exception as exc:
+            return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
+    def do_POST(self):
+        try:
+            parsed = urlparse(self.path)
+            payload = self._read_json()
+            if not isinstance(payload, dict):
+                raise PhononError("request body must be a JSON object")
+            if parsed.path == "/v1/resolve":
+                _, result = self.worker.handle("resolve", payload)
+                return self._send_json(HTTPStatus.OK, result)
+            if parsed.path == "/v1/audio/speech":
+                kind, body = self.worker.handle("synth", payload)
+                if kind == "pcm":
+                    return self._send(HTTPStatus.OK, body, "audio/pcm")
+                return self._send(HTTPStatus.OK, body, "audio/wav")
+            return self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+        except Exception as exc:
+            log.exception("request failed")
+            return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
+
+def serve(host: str, port: int) -> None:
+    Handler.worker = Worker()
+    server = ThreadingHTTPServer((host, port), Handler)
+    log.info("phonon daemon listening on http://%s:%d", host, port)
+    server.serve_forever()
+
+
+def main(argv) -> int:
+    parser = argparse.ArgumentParser(prog="phonon_server")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8771)
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    serve(args.host, args.port)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main(sys.argv[1:]))
+    except Exception as exc:
+        print(str(exc), file=sys.stderr)
+        raise SystemExit(1)

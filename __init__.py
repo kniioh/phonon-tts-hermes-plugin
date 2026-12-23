@@ -16,6 +16,6 @@ def register(ctx) -> None:
 
     ctx.register_tts_provider(PhononTTSProvider(setting))
     from .phonon_cli import make_handler, setup_parser
-    ctx.register_cli_command(name="phonon", help="Manage the local Phonon sidecar venv",
-        setup_fn=setup_parser, handler_fn=make_handler(),
-        description="Install the external phonon-venv used by tts.provider: phonon.")
+    ctx.register_cli_command(name="phonon", help="Manage the local Phonon daemon",
+        setup_fn=setup_parser, handler_fn=make_handler(setting),
+        description="Install/start the always-on phonon daemon used by tts.provider: phonon.")
