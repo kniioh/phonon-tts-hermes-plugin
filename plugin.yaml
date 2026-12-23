@@ -8,7 +8,7 @@ license: MIT
 tags: [tts, voice, local, phonon, ptts]
 requires_hermes: ">=0.22.2"
 platforms: [macos, linux]
-# Runtime dependencies: ptts (native), numpy, safetensors — see requirements.txt.
+# Runtime dependencies: ptts (native), numpy, safetensors, huggingface_hub — see requirements.txt.
 provides_tools: []
 provides_hooks: []
 config_schema:

@@ -102,7 +102,7 @@ CATALOG = [{"id": "Zoey", "display": "Zoey", "language": "en", "voice_id": "Nbpk
 
 def catalog_provider(catalog, **settings):
     prov = make_provider(**settings)
-    prov.list_voices = lambda: catalog  # no subprocess in unit tests
+    prov.list_voices = lambda: catalog  # no live ptts call in unit tests
     return prov
 
 
@@ -428,3 +428,59 @@ def test_warm_three_callers_start_once(monkeypatch):
     release.set()
     import time; time.sleep(0.1)
     assert len(starts) == 1
+
+
+def test_public_synthesis_moving_ref_stays_at_metadata_sha(monkeypatch, tmp_path):
+    """Real cached ref moves A->B after metadata probe; public synthesize()
+    must still fetch embeddings at A and pass hf://repo@A to TTS."""
+    import numpy as np
+    from safetensors.numpy import save_file
+    sha_a, sha_b = "a" * 40, "b" * 40
+    snap_a = tmp_path / "snapshots" / sha_a
+    (snap_a / "voices").mkdir(parents=True)
+    (snap_a / "voices.jsonl").write_text(
+        '{"name": "One", "voice_id": "one1", "filename": "voices/one.safetensors"}\n'
+        '{"name": "Two", "voice_id": "two2", "filename": "voices/two.safetensors"}\n')
+    moved = {"v": False}
+    def fake_download(repo_id, filename, revision, local_files_only=False):
+        if local_files_only:
+            return snap_a / filename
+        assert revision == sha_a, f"download at {revision}"
+        if filename.endswith(".safetensors"):
+            # Materialize the missing embedding at A only (never at B).
+            dest = snap_a / filename
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if not dest.exists():
+                save_file({"speaker_wavs": np.full((1, 512, 125), 1.0, dtype=np.float32)}, str(dest))
+            moved["v"] = True  # ref now points at B for any later resolution
+        return snap_a / filename
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", fake_download)
+    class Info: sha_id = sha_b
+    monkeypatch.setattr("huggingface_hub.HfApi.repo_info", lambda self, repo, revision=None: Info())
+    seen = {}
+    class FakeEngine:
+        def __init__(self, model, **kw): seen.update(kw)
+        def set_conditions(self, c): pass
+        def add_voice(self, *a, **k): pass
+        def synth(self, text, **k):
+            return np.full(2400, 0.1, dtype=np.float32)
+    import sys, types
+    fake = types.ModuleType("ptts"); fake.TTS = FakeEngine; fake.set_num_threads = lambda n: None
+    monkeypatch.setitem(sys.modules, "ptts", fake)
+    prov = make_provider(voice_catalog="hf://owner/repo@main", checkpoint="31m-en")
+    out = prov.synthesize("Hi", str(tmp_path / "o.wav"), voice="One:0.5+Two:0.5")
+    assert seen["voice_catalog"] == f"hf://owner/repo@{sha_a}"
+    assert Path(out).stat().st_size > 44
+
+def test_failed_pin_is_fatal_for_synthesis(monkeypatch, tmp_path):
+    monkeypatch.setattr("huggingface_hub.hf_hub_download",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("offline")))
+    class Info: sha_id = "b" * 40
+    def boom(self, repo, revision=None): raise RuntimeError("offline")
+    monkeypatch.setattr("huggingface_hub.HfApi.repo_info", boom)
+    calls = []
+    prov = make_provider(voice_catalog="hf://owner/repo@main")
+    monkeypatch.setattr(pp.PhononTTSProvider, "_tts", lambda self, ctor: calls.append(ctor) or object())
+    with pytest.raises(pp.PhononError, match="owner/repo"):
+        prov.synthesize("Hi", str(tmp_path / "o.wav"), voice="default")
+    assert calls == []  # TTS never constructed with floating @main

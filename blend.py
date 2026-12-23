@@ -24,6 +24,7 @@ import os
 import re
 import tempfile
 from pathlib import Path
+from dataclasses import dataclass
 from typing import Iterable, Mapping
 
 import numpy as np
@@ -123,9 +124,11 @@ def resolve_rev(repo: str, rev: str | None) -> str:
     try:
         cached = Path(hf_hub_download(repo_id=repo, filename="voices.jsonl",
                                       revision=rev, local_files_only=True))
-        parts = cached.parts
+        parts = list(cached.parts)
         if "snapshots" in parts:
-            sha = parts[parts.index("snapshots") + 1]
+            # Last snapshots/ component: the actual snapshot boundary of the
+            # returned file (a nested cache may contain an outer snapshots/).
+            sha = parts[len(parts) - parts[::-1].index("snapshots")]
             if _HEX_REV.match(sha):
                 return sha
     except Exception:
@@ -156,6 +159,67 @@ def _hf_root(repo: str, rev: str) -> Path:
     return _hf_download(repo, rev, "voices.jsonl").parent
 
 
+@dataclass
+class Catalog:
+    """One request-local, immutable resolution of a voice catalog."""
+    roots: list[Path]
+    repo: str | None = None
+    sha: str | None = None
+    _index: dict[str, Path] | None = None
+
+    @property
+    def is_local(self) -> bool:
+        return self.repo is None
+
+    @property
+    def pinned(self) -> str | None:
+        return f"hf://{self.repo}@{self.sha}" if self.repo and self.sha else None
+
+    @property
+    def index(self) -> dict[str, Path]:
+        if self._index is None:
+            idx: dict[str, Path] = {}
+            for root in self.roots:
+                idx.update(_catalog_index(root, strict=self.is_local))
+            self._index = idx
+        return self._index
+
+    def resolve(self, voice: str) -> Path:
+        if voice.endswith(".safetensors") and Path(voice).is_file():
+            return Path(voice)
+        hit = self.index.get(voice)
+        if hit:
+            return hit
+        if self.repo and self.sha:
+            for root in self.roots:
+                for jsonl in _jsonl_files(root):
+                    for entry, dest in _entries(jsonl):
+                        if voice in (entry.get("name"), entry.get("voice_id")) and not dest.is_file():
+                            return _download_embedding(root, entry, self.repo, self.sha)
+        if self.is_local:
+            raise BlendError(f"blend voice {voice!r} not found in local catalog "
+                             f"(no Hub fallback for local catalogs)")
+        raise BlendError(f"blend voice {voice!r} not found: not a .safetensors path and "
+                         f"not in any phonon-voices catalog (voices.jsonl)")
+
+
+def resolve_catalog(voice_catalog: str | None = None, *,
+                    catalog_roots: Iterable[Path] | None = None) -> Catalog:
+    """Resolve a catalog ONCE. HF: one sha for every lookup. Local: Hub-free."""
+    if catalog_roots is not None:
+        return Catalog(roots=list(catalog_roots))
+    raw = (voice_catalog or "").strip()
+    if not raw:
+        import ptts
+        raw = ptts.DEFAULT_VOICE_CATALOG
+    if raw.startswith("hf://"):
+        repo, rev = _parse_hf(raw)
+        sha = resolve_rev(repo, rev)
+        return Catalog(roots=[_hf_root(repo, sha)], repo=repo, sha=sha)
+    path = Path(raw).expanduser()
+    return Catalog(roots=[path] if _jsonl_files(path) else [])
+
+
 def _catalog_spec(voice_catalog: str | None):
     """(roots, hf_repo, hf_sha) — HF metadata resolved exactly once here.
 
@@ -164,16 +228,8 @@ def _catalog_spec(voice_catalog: str | None):
     network-free). The returned sha is the single immutable identity used
     for every component download in the request.
     """
-    raw = (voice_catalog or "").strip()
-    if not raw:
-        import ptts
-        raw = ptts.DEFAULT_VOICE_CATALOG
-    if raw.startswith("hf://"):
-        repo, rev = _parse_hf(raw)
-        sha = resolve_rev(repo, rev)
-        return [_hf_root(repo, sha)], repo, sha
-    path = Path(raw).expanduser()
-    return ([path] if _jsonl_files(path) else []), None, None
+    cat = resolve_catalog(voice_catalog)
+    return cat.roots, cat.repo, cat.sha
 
 
 def default_catalog_roots() -> list[Path]:
@@ -195,8 +251,7 @@ def effective_voice_catalog(voice_catalog: str | None) -> str | None:
     local/empty values pass through unchanged."""
     raw = (voice_catalog or "").strip()
     if raw.startswith("hf://"):
-        repo, rev = _parse_hf(raw)
-        return f"hf://{repo}@{resolve_rev(repo, rev)}"
+        return resolve_catalog(raw).pinned
     return raw or None
 
 
@@ -209,7 +264,7 @@ def _download_embedding(root: Path, entry: dict, repo: str, rev: str) -> Path:
 
 
 def resolve_voice(voice: str, *, catalog_roots: Iterable[Path] | None = None,
-                  voice_catalog: str | None = None) -> Path:
+                  voice_catalog: str | None = None, catalog: Catalog | None = None) -> Path:
     """Resolve a blend entry's voice to a .safetensors path (path, name, or id).
 
     HF catalogs: metadata (``voices.jsonl``) and any missing embedding are
@@ -217,28 +272,9 @@ def resolve_voice(voice: str, *, catalog_roots: Iterable[Path] | None = None,
     ``catalog_roots`` or a local ``voice_catalog``) never fall back to the
     Hub: a listed-but-missing file fails with no Hub call.
     """
-    if voice.endswith(".safetensors") and Path(voice).is_file():
-        return Path(voice)
-    if catalog_roots is not None:
-        roots, hf_repo, hf_sha = list(catalog_roots), None, None
-    else:
-        roots, hf_repo, hf_sha = _catalog_spec(voice_catalog)
-    is_local = hf_repo is None
-    for root in roots:
-        path = _catalog_index(root, strict=is_local).get(voice)
-        if path:
-            return path
-    if hf_repo and hf_sha:
-        for root in roots:
-            for jsonl in _jsonl_files(root):
-                for entry, dest in _entries(jsonl):
-                    if voice in (entry.get("name"), entry.get("voice_id")) and not dest.is_file():
-                        return _download_embedding(root, entry, hf_repo, hf_sha)
-    if is_local:
-        raise BlendError(f"blend voice {voice!r} not found in local catalog "
-                         f"(no Hub fallback for local catalogs)")
-    raise BlendError(f"blend voice {voice!r} not found: not a .safetensors path and "
-                     f"not in any phonon-voices catalog (voices.jsonl)")
+    if catalog is not None:
+        return catalog.resolve(voice)
+    return resolve_catalog(voice_catalog, catalog_roots=catalog_roots).resolve(voice)
 
 
 def _file_hash(path: Path) -> str:
@@ -252,7 +288,7 @@ def _blend_key(resolved: list[tuple[Path, float]]) -> str:
 
 def blend_voices(entries: Iterable[Mapping[str, object]], *, cache_dir: Path | None = None,
                  catalog_roots: Iterable[Path] | None = None,
-                 voice_catalog: str | None = None) -> Path:
+                 voice_catalog: str | None = None, catalog: Catalog | None = None) -> Path:
     """Weighted-average ``speaker_wavs`` over ``[{voice, weight}, ...]`` -> cached .safetensors.
 
     Weights are normalized to sum 1. Cache key hashes resolved file *contents*
@@ -275,7 +311,8 @@ def blend_voices(entries: Iterable[Mapping[str, object]], *, cache_dir: Path | N
     if not parsed or sum(w for _, w in parsed) <= 0:
         raise BlendError("blend needs at least one entry with weight > 0")
 
-    resolved = [(resolve_voice(v, catalog_roots=catalog_roots, voice_catalog=voice_catalog), w) for v, w in parsed]
+    cat = catalog or resolve_catalog(voice_catalog, catalog_roots=catalog_roots)
+    resolved = [(cat.resolve(v), w) for v, w in parsed]
     total = sum(w for _, w in resolved)
     resolved = [(p, w / total) for p, w in resolved]
 

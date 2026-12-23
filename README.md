@@ -92,7 +92,7 @@ The `40m-multilingual` checkpoint is CC BY-NC and gated on the Hub. Until access
 fails with an actionable message (verified):
 
 ```
-Phonon model hf://gradium/phonon-40m-multilingual is gated on Hugging Face: accept its terms at
+Phonon model gradium/phonon-40m-multilingual is gated on Hugging Face: accept its terms at
 https://huggingface.co/gradium/phonon-40m-multilingual with the signed-in account
 (`hf auth whoami`), run `hf auth login` (or set HF_TOKEN), then retry.
 ```
@@ -140,7 +140,7 @@ embedding, so `cfg_coef` ≠ 1.0 is dropped for blends (same as catalog voices).
 Unit tests mock `ptts.TTS` (no live model, no network):
 
 ```bash
-cd ~/.hermes/plugins/phonon-tts && uv run --with pytest --with numpy --with ptts --with safetensors --with huggingface_hub python -m pytest tests/   # or: python -m pytest tests/ in a venv with requirements.txt installed
+cd ~/.hermes/plugins/phonon-tts && uv run --python ~/.hermes/hermes-agent/.venv/bin/python -r requirements.txt python -m pytest tests/   # or: python -m pytest tests/ in a venv with requirements.txt installed
 ```
 
 Tests: settings resolution/precedence, rewrites forwarding, voice resolution, model aliases,

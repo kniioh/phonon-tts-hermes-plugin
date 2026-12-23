@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from agent.tts_provider import TTSProvider
-from .blend import BlendError, blend_voices, effective_voice_catalog
+from .blend import BlendError, Catalog, blend_voices, resolve_catalog
 
 Setting = Callable[[str, Any], Any]
 logger = logging.getLogger(__name__)
@@ -174,23 +174,36 @@ class PhononTTSProvider(TTSProvider):
     def default_voice(self) -> Optional[str]:
         return str(self._setting("voice", None) or DEFAULT_VOICE)
 
-    def _voice(self, voice: Optional[str] = None) -> str:
+    def _catalog(self) -> Catalog:
+        try:
+            return resolve_catalog(self._voice_catalog())
+        except BlendError as exc:
+            raise PhononError(str(exc)) from None
+
+    def _voice(self, voice: Optional[str] = None, *, catalog: Catalog | None = None) -> str:
         chosen = (voice or self._setting("voice", None) or DEFAULT_VOICE).strip()
         if "+" in chosen or (":" in chosen and not chosen.startswith(".")):
             entries = parse_voice_string(chosen)
             if len(entries) > 1:
                 try:
-                    return str(blend_voices(entries))
+                    return str(blend_voices(entries, catalog=catalog))
                 except BlendError as exc:
                     raise PhononError(str(exc)) from None
             chosen = str(entries[0]["voice"])
-        catalog = self.list_voices()
-        if (catalog and chosen != DEFAULT_VOICE and not chosen.endswith(_VOICE_PATHISH)
+        if catalog is not None and catalog.repo:
+            if (chosen != DEFAULT_VOICE and not chosen.endswith(_VOICE_PATHISH)
+                    and "/" not in chosen and chosen not in catalog.index):
+                raise PhononError(f"unknown Phonon voice {chosen!r}: not in pinned "
+                                  f"catalog {catalog.pinned} and not the checkpoint's "
+                                  f"'{DEFAULT_VOICE}' voice")
+            return chosen
+        catalog_entries = self.list_voices()
+        if (catalog_entries and chosen != DEFAULT_VOICE and not chosen.endswith(_VOICE_PATHISH)
                 and "/" not in chosen
-                and chosen not in {e["id"] for e in catalog}
-                and chosen not in {e["voice_id"] for e in catalog}):
+                and chosen not in {e["id"] for e in catalog_entries}
+                and chosen not in {e["voice_id"] for e in catalog_entries}):
             raise PhononError(f"unknown Phonon voice {chosen!r}: not a catalog voice name or id "
-                              f"({len(catalog)} in the catalog) and not the checkpoint's "
+                              f"({len(catalog_entries)} in the catalog) and not the checkpoint's "
                               f"'{DEFAULT_VOICE}' voice; `ptts.catalog_voices()` lists them")
         # Path-like or checkpoint-bundled names pass through; ptts validates at run time.
         return chosen
@@ -217,13 +230,14 @@ class PhononTTSProvider(TTSProvider):
         voice; 2+ entries blend into a cached .safetensors (still precomputed,
         so CFG stays 1.0-only — see _cfg_coef)."""
         raw = (voice or self._setting("voice", None) or DEFAULT_VOICE).strip()
+        cat = self._catalog() if self._voice_catalog() else None
         if "+" not in raw and ":" not in raw:
-            return self._voice(raw), False
+            return self._voice(raw, catalog=cat), False, cat
         entries = parse_voice_string(raw)
         if len(entries) == 1:
-            return self._voice(entries[0]["voice"]), False
+            return self._voice(entries[0]["voice"], catalog=cat), False, cat
         try:
-            return str(blend_voices(entries, voice_catalog=self._voice_catalog())), True
+            return str(blend_voices(entries, catalog=cat)), True, cat
         except BlendError as exc:
             raise PhononError(str(exc)) from None
 
@@ -313,7 +327,8 @@ class PhononTTSProvider(TTSProvider):
         return value if value > 0 else 1.0
 
     def synth_kwargs(self, *, voice: Optional[str] = None, model: Optional[str] = None,
-                     speed: Optional[float] = None, precomputed: bool = False) -> dict[str, Any]:
+                     speed: Optional[float] = None, precomputed: bool = False,
+                     catalog: Catalog | None = None, _catalog_resolved: bool = False) -> dict[str, Any]:
         """(TTS constructor kwargs, synth kwargs) for one render (pure apart from settings)."""
         chosen_model = self._model(model)
         if speed is None:
@@ -326,17 +341,16 @@ class PhononTTSProvider(TTSProvider):
             ctor["quant"] = self._quant()
         if self._device():
             ctor["device"] = self._device()
-        if self._voice_catalog():
-            # Pin HF catalogs to one immutable sha for this render.
-            try:
-                ctor["voice_catalog"] = effective_voice_catalog(self._voice_catalog()) or self._voice_catalog()
-            except Exception:
-                ctor["voice_catalog"] = self._voice_catalog()
-        kwargs: dict[str, Any] = {"voice": self._voice(voice),
+        cat = catalog
+        if self._voice_catalog() and not _catalog_resolved:
+            cat = self._catalog()  # fatal on failure: never a floating hf:// catalog
+        if cat is not None and cat.pinned:
+            ctor["voice_catalog"] = cat.pinned
+        kwargs: dict[str, Any] = {"voice": self._voice(voice, catalog=cat),
                                   "temperature": self._temperature()}
         if self._seed() is not None:
             kwargs["seed"] = self._seed()
-        cfg = self._cfg_coef(self._voice(voice), precomputed=precomputed)
+        cfg = self._cfg_coef(self._voice(voice, catalog=cat), precomputed=precomputed)
         if cfg is not None:
             kwargs["cfg_coef"] = cfg
         if delta is not None:
@@ -373,9 +387,10 @@ class PhononTTSProvider(TTSProvider):
         path = Path(output_path)
         if path.suffix.lower() != ".wav":
             path = path.with_suffix(".wav")
-        chosen_voice, is_blend = self._resolve_voice(voice)
+        chosen_voice, is_blend, cat = self._resolve_voice(voice)
         ctor, kwargs = self.synth_kwargs(voice=chosen_voice, model=model, speed=speed,
-                                         precomputed=is_blend)
+                                         precomputed=is_blend, catalog=cat,
+                                         _catalog_resolved=True)
         try:
             with self._lock:
                 tts = self._tts(ctor)
