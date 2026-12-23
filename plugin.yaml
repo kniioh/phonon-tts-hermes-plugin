@@ -1,0 +1,83 @@
+name: phonon-tts
+version: 0.1.0
+manifest_version: 2
+api_version: 1
+description: "Local Phonon text-to-speech through the ptts CLI: tts.provider phonon, 165 catalog voices across 15 languages, word rewrites that read numbers, times, dates and phone numbers aloud, per-profile model/voice/seed settings, nothing leaves the machine."
+author: "Kari"
+license: MIT
+tags: [tts, voice, local, phonon, ptts]
+requires_hermes: ">=0.22.2"
+platforms: [macos, linux]
+# ptts is a native CLI (Rust); the plugin itself uses only the standard library inside Hermes.
+external_dependencies:
+  - name: ptts
+    check: "ptts --version"
+    install: "macOS: brew install gradium-ai/tap/ptts. Otherwise see https://huggingface.co/gradium"
+provides_tools: []
+provides_hooks: []
+config_schema:
+  checkpoint:
+    type: str
+    default: hf://gradium/phonon-31m-en
+    label: Checkpoint (model)
+    description: "Checkpoint: an alias (31m-en, 40m-en, 40m-fr, 40m-de, 40m-es, 40m-pt, 40m-multilingual), an hf://owner/name[@revision] repo, or a local checkpoint directory. 40m-multilingual is gated (CC BY-NC): accept its terms on huggingface.co and run `hf auth login`. tts.model, when set, wins. Named checkpoint because Hermes plugin settings reserve the key name model."
+  voice:
+    type: str
+    default: default
+    label: Voice
+    description: "Voice as a string: a single voice (`Brooklyn`, `default`, a catalog voice id, or a path to a .safetensors voice / ~10 s audio file to clone), or a blend of name:weight pairs joined by +: `Brooklyn:0.7+Zoey:0.3` (weights normalize to 1; a bare name means weight 1.0, so `Brooklyn+Zoey` = 50/50). Blends are cached by hash of voices+weights and are precomputed embeddings, so cfg_coef stays 1.0-only. `ptts --list-voices` lists the catalog. tts.voice, when set, wins."
+  rewrites:
+    type: str
+    default: all
+    label: Word rewrites
+    description: "Which text rewrites ptts runs before tokenizing: `default` (numbers, currency, codes, emails, urls, abbreviations...), `all` (those plus phones, times, dates), `none`, or comma-separated rule names. `all` is the plugin default so replies read '3:30 pm' and phone numbers aloud. No effect with lang: none."
+  speed:
+    type: float
+    default: 1.0
+    label: Speed
+    description: "Persistent speed multiplier. Phonon has no speed parameter; maps to the ptts duration_delta conditioner delta = clamp(1/speed - 1, -0.5, +2.0) (soft/saturating). Per-call tts.speed wins. 1.0 sends no flag."
+  temperature:
+    type: float
+    default: 0.3
+    label: Temperature
+    description: "Sampling temperature (ptts default 0.3). Lower = steadier, higher = more expressive."
+  seed:
+    type: int
+    default: 0
+    label: Seed
+    description: "Fixed sampling seed for reproducible renders (0 = let ptts use its own default seed). Same text + seed + settings = byte-identical WAV."
+  cfg_coef:
+    type: float
+    default: 0
+    label: CFG coefficient
+    description: "Classifier-free guidance coefficient, only sent when non-zero (1.0 disables CFG). ptts 0.10.0 rejects cfg != 1.0 for precomputed-embedding voices (checkpoint default and catalog voices): it needs the voice's source audio."
+  quant:
+    type: str
+    default: q8
+    label: Quantization
+    description: "Weight format for the flow-LM linears (CPU only): q8 (ships in the gradium repos; also matches the file name in the repo), q4k, or `none` for the standard weights. CPU-only: setting it pins inference to the CPU, which beats Metal on these small models."
+  lang:
+    type: str
+    default: ""
+    label: Language
+    description: "Language the text is normalized as (en, fr, de, es, pt, ...). Empty = derive from the model name (phonon-40m-fr -> fr, else en). `none` hands the text to the tokenizer as written (skips rewrites)."
+  threads:
+    type: int
+    default: 0
+    label: CPU threads
+    description: "Threads for tensor ops (0 = ptts default, one per logical core)."
+  voice_catalog:
+    type: str
+    default: ""
+    label: Voice catalog
+    description: "Catalog ptts looks --voice up in when the checkpoint has no voice of that name: hf://owner/name[@revision] or a local JSONL/folder. Empty = ptts' pinned default catalog (165 voices). Applies to synthesis and to the voice picker."
+  device:
+    type: str
+    default: ""
+    label: Device
+    description: "auto, cpu, metal, cuda, vulkan. Empty = ptts default (auto; --quant pins to cpu)."
+  voice_compatible:
+    type: bool
+    default: false
+    label: Voice-bubble delivery
+    description: "Opt in so the gateway converts renders to Opus for native voice bubbles (Telegram et al.) instead of attaching plain audio."
