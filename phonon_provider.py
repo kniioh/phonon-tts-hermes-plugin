@@ -238,13 +238,22 @@ class PhononTTSProvider(TTSProvider):
         so CFG stays 1.0-only — see _cfg_coef)."""
         raw = (voice or self._setting("voice", None) or DEFAULT_VOICE).strip()
         entries = parse_voice_string(raw) if ("+" in raw or (":" in raw and not raw.startswith("."))) else None
-        direct_only = bool(entries) and len(entries) > 1 and all(
-            str(e["voice"]).endswith(".safetensors") and Path(str(e["voice"])).is_file()
-            for e in entries)
-        parsed_name = str(entries[0]["voice"]) if entries and len(entries) == 1 else raw
-        single_named = (entries is None or len(entries) == 1) and not _voice_pathish(parsed_name) and parsed_name != DEFAULT_VOICE
-        direct_single = parsed_name.endswith(".safetensors") and Path(parsed_name).is_file()
-        cat = self._catalog() if not direct_only and not direct_single and (self._voice_catalog() or single_named) else None
+        # One classification decides catalog resolution: direct .safetensors paths
+        # and the checkpoint `default` need no catalog; everything else does.
+        # An explicit voice_catalog still resolves for named voices.
+        if entries and len(entries) > 1:
+            is_direct = all(
+                str(e["voice"]).endswith(".safetensors") and Path(str(e["voice"])).is_file()
+                for e in entries)
+            needs_catalog = not is_direct
+        elif entries:
+            is_direct = str(entries[0]["voice"]).endswith(".safetensors") \
+                and Path(str(entries[0]["voice"])).is_file()
+            needs_catalog = not is_direct and str(entries[0]["voice"]) != DEFAULT_VOICE
+        else:
+            is_direct = _voice_pathish(raw)
+            needs_catalog = not is_direct and raw != DEFAULT_VOICE
+        cat = self._catalog() if needs_catalog or (self._voice_catalog() and not is_direct) else None
         if "+" not in raw and ":" not in raw:
             return self._voice(raw, catalog=cat), False, cat
         if entries is None:
