@@ -6,20 +6,30 @@ numbers, times, dates and phone numbers aloud, per-profile model/voice/seed sett
 
 ## Install
 
-1. Install the Python API into the Hermes venv (no CLI binary needed):
+Per target `HERMES_HOME` (the sidecar venv lives at `$HERMES_HOME/phonon-venv`,
+so each profile home needs its own install):
 
-   ```bash
-   uv pip install --python ~/.hermes/hermes-agent/.venv/bin/python -r requirements.txt   # ptts 0.10.0 + numpy + safetensors + huggingface_hub
-   ```
-
-2. Put this directory at `~/.hermes/plugins/phonon-tts/` (survives `hermes update`; no git
+1. Put this directory at `~/.hermes/plugins/phonon-tts/` (survives `hermes update`; no git
    repo required). For a named profile, link it into that profile's home:
 
    ```bash
    ln -sfn ~/.hermes/plugins/phonon-tts ~/.hermes/profiles/<profile>/plugins/phonon-tts
    ```
 
-3. Enable + opt in, per profile (`~/.hermes/profiles/<profile>/config.yaml`, or `~/.hermes/config.yaml`
+2. Enable the plugin:
+
+   ```bash
+   hermes plugins enable phonon-tts
+   ```
+
+3. Build the external sidecar venv (ptts 0.10.0 + numpy + safetensors + huggingface_hub
+   in `~/.hermes/phonon-venv`; nothing is imported inside the Hermes process):
+
+   ```bash
+   hermes phonon install
+   ```
+
+4. Opt in, per profile (`~/.hermes/profiles/<profile>/config.yaml`, or `~/.hermes/config.yaml`
    for the default profile):
 
    ```yaml
@@ -103,7 +113,7 @@ Phonon has no speed parameter. The persistent settings `speed` (default `1.0`) m
 `duration_delta` conditioner as `delta = clamp(1/speed − 1, −0.5, +2.0)`; per-call `tts.speed`
 still wins over the settings value. Measured on ptts 0.10.0: the sign is right
 (faster → shorter) but the conditioner is **soft and saturating** — a `speed: 2.0` reply came out
-≈20 % shorter (3.28 s → 2.64 s), not half. Treat it as a nudge, not a clock; `speed: 1.0` sends no flag at all; on a cached engine it calls `set_conditions({})`, clearing any prior duration_delta conditioning.
+≈20 % shorter (3.28 s → 2.64 s), not half. Treat it as a nudge, not a clock; `speed: 1.0` sends no flag at all; on the reused engine it calls `set_conditions({})`, clearing any prior duration_delta conditioning.
 
 ## Voice blends
 
@@ -126,18 +136,22 @@ embedding, so `cfg_coef` ≠ 1.0 is dropped for blends (same as catalog voices).
 
 ## Engine notes (ptts 0.10.0)
 
-* One cached `ptts.TTS(model, lang=…, rewrites=…, quant=…, device=…, voice_catalog=…)` instance
-  per (model, lang, rewrites, quant, device, voice_catalog) — a single current
-  engine is retained and replaced when the key changes; each chunk calls
+* A long-lived sidecar worker (`sidecar.py --worker`) holds one cached
+  `ptts.TTS(model, lang=…, rewrites=…, quant=…, device=…, voice_catalog=…)` instance
+  per (model, lang, rewrites, quant, device, voice_catalog) — the same engine
+  is reused across renders, including the 1.5×→1.0×→0.5×→1.0× speed sequence
+  (only `set_conditions` changes per render). Each chunk calls
   `synth(text, voice=…, temperature=…, seed=…, cfg_coef=…)` and the float32
   waveform is written as a 24 kHz mono int16 WAV; per the Hermes provider
   contract the plugin returns the `.wav` path and Hermes converts for MP3/Opus.
-* `is_available()` is an import check — no model load, no network, picker-safe.
+* `is_available()` and `hermes phonon status` import-check ptts, numpy,
+  safetensors and huggingface_hub in the venv Python — a partial venv reports
+  not-ready (non-zero) — no model load, no network, picker-safe.
 * Streaming (`streams_pcm`) is not opted into in v1: per-sentence synthesis covers it.
 
 ## Tests
 
-Unit tests mock `ptts.TTS` (no live model, no network):
+Unit tests mock the sidecar (no live model, no network):
 
 ```bash
 cd ~/.hermes/plugins/phonon-tts && uv run --with-requirements requirements.txt --with pytest python -m pytest tests/
