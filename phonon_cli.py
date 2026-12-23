@@ -38,7 +38,8 @@ def make_handler():
                 out = subprocess.run([str(py), "-c",
                     "import ptts, numpy, safetensors, huggingface_hub; "
                     "print(getattr(ptts, '__version__', 'ok'))"],
-                                     capture_output=True, text=True)
+                                     capture_output=True, text=True,
+                                     env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"})
                 print(f"{py}: {out.stdout.strip() or out.stderr.strip()}")
                 if out.returncode != 0: return 1
             else:
