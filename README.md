@@ -18,11 +18,17 @@ Same sentence through three defaults, measured on this machine
 
 > "Default voice comparison: 3:30 pm, call 0800 555 1234, five dollars."
 
-| Provider | Default | Render | Local? | Notes |
-|---|---|---|---|---|
-| KittenTTS (Hermes-native, local) | `kitten-tts-nano-0.8-int8`, voice `Jasper`, 24 kHz WAV | 7.7 s, 370 KB | Yes | The local built-in on Python 3.14 (NeuTTS is gated to < 3.14). `clean_text` tidies numbers, but times/phones are read as written. |
-| Kokoro | `af_heart`, 24 kHz WAV | 8.2 s, 394 KB | Yes | No rewrites: "3:30 pm" and "0800 555 1234" are read as written. |
-| Phonon (this plugin) | `31m-en` / `default`, 24 kHz WAV, rewrites `all` | 9.3 s, 445 KB | Yes | Rewrites read the time and phone number aloud. |
+| Provider | Default | Render | Local? | Notes | Listen |
+|---|---|---|---|---|---|
+| KittenTTS (Hermes-native, local) | `kitten-tts-nano-0.8-int8`, voice `Jasper`, 24 kHz WAV | 7.7 s, 370 KB | Yes | The local built-in on Python 3.14 (NeuTTS is gated to < 3.14). `clean_text` tidies numbers, but times/phones are read as written. | [🎵](https://cdn.jsdelivr.net/gh/kniioh/phonon-tts-hermes-plugin@main/examples/default-voice-comparison/kitten-tts-jasper.mp3) |
+| Kokoro | `af_heart`, 24 kHz WAV | 8.2 s, 394 KB | Yes | No rewrites: "3:30 pm" and "0800 555 1234" are read as written. | [🎵](https://cdn.jsdelivr.net/gh/kniioh/phonon-tts-hermes-plugin@main/examples/default-voice-comparison/kokoro-af-heart.mp3) |
+| Phonon (this plugin) | `31m-en` / `default`, 24 kHz WAV, rewrites `all` | 9.3 s, 445 KB | Yes | Rewrites read the time and phone number aloud. | [🎵](https://cdn.jsdelivr.net/gh/kniioh/phonon-tts-hermes-plugin@main/examples/default-voice-comparison/phonon-31m-en-default.mp3) |
+
+Clips are MP3 (96 kbps) in `examples/default-voice-comparison/`. GitHub
+strips `<audio>` tags from Markdown, so the Listen links use jsDelivr
+(CDN `content-type: audio/mpeg`, no `content-disposition`) — a click
+plays the browser's media player instead of downloading. The links
+resolve once this branch is on `main`.
 
 ## Install
 
