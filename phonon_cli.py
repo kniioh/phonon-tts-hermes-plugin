@@ -7,8 +7,30 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import phonon_service as service
+from . import cache_prune as prune
 
 Setting = Callable[[str, Any], Any]
+
+
+def prune_settings(setting: Setting) -> tuple[bool, int]:
+    enabled = setting("prune_caches", False) is True or str(setting("prune_caches", False)).lower() == "true"
+    try:
+        max_age = int(setting("prune_caches_max_age_days", prune.DEFAULT_MAX_AGE_DAYS))
+    except (TypeError, ValueError):
+        max_age = prune.DEFAULT_MAX_AGE_DAYS
+    return enabled, max_age if max_age > 0 else prune.DEFAULT_MAX_AGE_DAYS
+
+
+def _report_prune(cfg, setting) -> None:
+    enabled, max_age = prune_settings(setting)
+    if not enabled:
+        return
+    report = prune.prune_caches(enabled=True, max_age_days=max_age,
+                                health_check=lambda: service.health(cfg))
+    for line in report.lines():
+        print(line)
+    if report.skipped:
+        print(f"prune: skipped — {report.skipped}")
 
 
 def service_config(setting: Setting) -> service.ServiceConfig:
@@ -40,11 +62,15 @@ def make_handler(setting: Setting | None = None):
                 raw_port = setting("port", None)
                 if raw_port not in (None, "") and str(raw_port) != str(cfg.port):
                     print(f"warning: port setting {raw_port!r} is not a usable TCP port; using {cfg.port}")
+                _report_prune(cfg, setting)  # daemon not yet started: safe to prune
                 service.install(cfg)
                 print("Next: hermes config set tts.provider phonon")
             elif cmd == "status":
                 print(json.dumps(service.status(cfg), indent=2))
             elif cmd == "restart":
+                if prune_settings(setting)[0]:
+                    service.stop(cfg)  # prune only while the daemon is stopped
+                    _report_prune(cfg, setting)
                 service.restart(cfg)
                 print(f"Restarted {cfg.label}.")
             elif cmd == "uninstall":

@@ -265,6 +265,18 @@ def install(cfg: ServiceConfig, run: Runner = subprocess.run, say: Callable[[str
     say(f"Phonon daemon installed: {cfg.base_url} (launchd label {cfg.label}).")
 
 
+def stop(cfg: ServiceConfig, run: Runner = subprocess.run) -> None:
+    """Stop the daemon and positively verify absence (prune runs between stop and restart)."""
+    if _linux():
+        run(["systemctl", "--user", "stop", cfg.unit_name], check=False, capture_output=True)
+        if not _wait_absent_linux(cfg, run):
+            raise RuntimeError(f"daemon stop unverified for {cfg.unit_name}")
+    else:
+        run(["launchctl", "bootout", f"{_domain()}/{cfg.label}"], check=False, capture_output=True)
+        if not _wait_absent_darwin(cfg, run):
+            raise RuntimeError(f"daemon stop unverified for {cfg.label}")
+
+
 def restart(cfg: ServiceConfig, run: Runner = subprocess.run) -> None:
     if _linux():
         run(["systemctl", "--user", "daemon-reload"], check=True, capture_output=True)
