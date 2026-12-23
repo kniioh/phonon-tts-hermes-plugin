@@ -57,9 +57,9 @@ so each profile home needs its own install):
    just try again — the next one will be quick. To avoid the wait, use
    the voice once after installing, before your first real reply.
    (Under the hood: a first render waits up to 60 seconds for the
-   download, then retries once; Hermes' warm-up only primes the
-   configured voice, so a voice picked for one reply still downloads
-   the first time it's used.)
+   download, then retries once; Hermes' warm-up only gets the
+   configured voice ready, so a voice picked for one reply still
+   downloads the first time it's used.)
 
 ## Install (Git URL)
 
