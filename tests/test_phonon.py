@@ -558,20 +558,20 @@ def test_weighted_default_and_standalone_path_skip_catalog_resolution(monkeypatc
 # ---- correction round 2 ---------------------------------------------------------------------
 def test_engine_ctor_does_not_mutate_conditions(monkeypatch):
     import sys, types
-    import phonon_server as sidecar
+    import phonon_server
     seen = {}
     class FakeTTS:
         def __init__(self, model, **kw): seen.update(kw)
     m = types.ModuleType("ptts"); m.TTS = FakeTTS
     monkeypatch.setitem(sys.modules, "ptts", m)
     ctor = {"model": "m", "conditions": {"duration_delta": -0.333}}
-    sidecar.Worker()._engine(ctor)
+    phonon_server.Worker()._engine(ctor)
     assert ctor["conditions"] == {"duration_delta": -0.333}
     assert "conditions" not in seen
 
 def test_weighted_single_voice_normalized_in_synth(monkeypatch, tmp_path):
     import sys, types, numpy as np
-    import phonon_server as sidecar
+    import phonon_server
     got = {}
     class FakeTTS:
         def __init__(self, model, **kw): pass
@@ -580,8 +580,8 @@ def test_weighted_single_voice_normalized_in_synth(monkeypatch, tmp_path):
     m = types.ModuleType("ptts"); m.TTS = FakeTTS; m.set_num_threads = lambda n: None
     monkeypatch.setitem(sys.modules, "ptts", m)
     # Stub _resolve to exercise handle's kwargs assignment for a weighted single.
-    monkeypatch.setattr(sidecar, "_resolve", lambda voice, cat, cwd=None: ("Zoey", False, None))
-    kind, body = sidecar.Worker().handle("synth", {"text": "Hi",
+    monkeypatch.setattr(phonon_server, "_resolve", lambda voice, cat, cwd=None: ("Zoey", False, None))
+    kind, body = phonon_server.Worker().handle("synth", {"text": "Hi",
         "ctor": {"model": "m", "conditions": {"duration_delta": -0.333}},
         "kwargs": {"voice": "Zoey:1"}, "voice": "Zoey:1", "is_blend": False})
     assert kind == "wav" and len(body) > 44

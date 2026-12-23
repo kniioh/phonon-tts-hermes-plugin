@@ -21,7 +21,7 @@ from typing import Callable, Optional
 from xml.sax.saxutils import escape
 
 PLUGIN_ROOT = Path(__file__).resolve().parent
-SERVER_SOURCES = (PLUGIN_ROOT / "phonon_server.py", PLUGIN_ROOT / "blend.py")
+SERVER_SOURCES = (PLUGIN_ROOT / "phonon_server.py", PLUGIN_ROOT / "blend.py", PLUGIN_ROOT / "phonon_provider.py")
 REQUIREMENTS = PLUGIN_ROOT / "requirements.txt"
 
 PYTHON_VERSION = "3.12"
