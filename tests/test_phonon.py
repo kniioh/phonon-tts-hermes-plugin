@@ -213,6 +213,12 @@ def test_synthesize_api_failure_is_actionable(tmp_path, monkeypatch):
         prov.synthesize("Hello", str(tmp_path / "reply.wav"))
 
 
+def test_is_available_importability_probe(monkeypatch, tmp_path):
+    py = tmp_path / "python"; py.write_text("#!/bin/sh\nimport sys; sys.exit(1 if 'ptts' in sys.argv else 0)\n")
+    py.chmod(0o755)
+    monkeypatch.setattr(pp, "venv_python", lambda: py)
+    assert make_provider().is_available() is False
+
 def test_is_available_is_venv_file_check(monkeypatch):
     monkeypatch.setattr(pp, "venv_python", lambda: Path("/nonexistent/phonon-venv/bin/python"))
     assert make_provider().is_available() is False
@@ -470,12 +476,13 @@ def test_warm_three_callers_start_once(monkeypatch):
     assert len(starts) == 1
 
 
-def test_public_synthesis_forwards_resolved_catalog(monkeypatch, tmp_path):
+def test_public_synthesis_forwards_catalog_in_synth_payload(monkeypatch, tmp_path):
     calls = fake_sidecar(monkeypatch)
     prov = make_provider(voice_catalog="hf://owner/repo@main", checkpoint="31m-en")
     out = prov.synthesize("Hi", str(tmp_path / "o.wav"), voice="One:0.5+Two:0.5")
     assert Path(out).stat().st_size > 44
-    assert any(c[0] == "resolve" for c in calls)
+    synth = [c for c in calls if c[0] == "synth"][0][1]
+    assert synth["voice_catalog"] == "hf://owner/repo@main" and synth["is_blend"]
 
 def test_cold_single_voice_forwarded(monkeypatch, tmp_path):
     calls = fake_sidecar(monkeypatch)
@@ -492,7 +499,7 @@ def test_local_catalog_forwarded_to_ctor(monkeypatch, tmp_path):
     prov.list_voices = lambda: [{"id": "X", "voice_id": "x1"}]
     prov.synthesize("Hi", str(tmp_path / "o.wav"), voice="X")
     synth = [c for c in calls if c[0] == "synth"][0][1]
-    assert synth["ctor"].get("voice_catalog") == str(d) or synth["ctor"].get("voice_catalog")
+    assert synth["voice_catalog"] == str(d)
 
 def test_failed_pin_is_fatal_for_synthesis(monkeypatch, tmp_path):
     calls = fake_sidecar(monkeypatch)

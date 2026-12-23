@@ -8,6 +8,10 @@ license: MIT
 tags: [tts, voice, local, phonon, ptts]
 requires_hermes: ">=0.22.2"
 platforms: [macos, linux]
+python_runtime: external
+external_dependencies:
+  - name: uv
+    check: "uv --version"
 # Runtime dependencies: ptts (native), numpy, safetensors, huggingface_hub — see requirements.txt.
 provides_tools: []
 provides_hooks: []

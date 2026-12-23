@@ -35,9 +35,12 @@ def make_handler():
             elif getattr(args, "phonon_command", None) == "status":
                 py = venv_dir() / "bin" / "python"
                 if not py.is_file(): print(f"not installed: {py}"); return 1
-                out = subprocess.run([str(py), "-c", "import ptts; print(ptts.__version__ if hasattr(ptts,'__version__') else 'ok')"],
+                out = subprocess.run([str(py), "-c",
+                    "import ptts, numpy, safetensors, huggingface_hub; "
+                    "print(getattr(ptts, '__version__', 'ok'))"],
                                      capture_output=True, text=True)
                 print(f"{py}: {out.stdout.strip() or out.stderr.strip()}")
+                if out.returncode != 0: return 1
             else:
                 print("Usage: hermes phonon {install|status}"); return 2
         except Exception as exc: print(f"error: {exc}"); return 1

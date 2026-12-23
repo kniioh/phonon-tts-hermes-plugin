@@ -1,7 +1,7 @@
 """Hermes TTS provider through the ``ptts`` Python API (Phonon, by Gradium).
 
-One cached ``ptts.TTS`` instance per (model, lang, rewrites, quant, device); each
-chunk calls ``synth()`` and the float32 waveform is written as a 24 kHz mono
+One long-lived sidecar worker holds one cached ``ptts.TTS`` instance per
+(model, lang, rewrites, quant, device, voice_catalog); each chunk calls ``synth()`` and the float32 waveform is written as a 24 kHz mono
 int16 WAV (same output shape as the CLI). Model weights download on first use
 into the shared Hugging Face cache; inference is local.
 
@@ -161,6 +161,8 @@ class PhononTTSProvider(TTSProvider):
         self._voice_cache: Optional[list[dict[str, Any]]] = None
         self._voice_cache_key: Optional[str] = None
         self._lock = threading.RLock()
+        self._worker = None
+        self._worker_lock = threading.Lock()
         self._warming = False
         self._warm_lock = threading.Lock()
 
@@ -175,8 +177,21 @@ class PhononTTSProvider(TTSProvider):
 
     # ---- availability -------------------------------------------------------------------------
     def is_available(self) -> bool:
-        """Sidecar venv present (file check only; no import, no model load)."""
-        return venv_python().is_file()
+        """Sidecar venv importable (ptts+numpy+safetensors+huggingface_hub).
+
+        Runs a stdlib ``-c`` import probe in the venv Python; no model load,
+        no network, picker-safe. A partial venv (interpreter present, deps
+        missing) reports False.
+        """
+        py = venv_python()
+        if not py.is_file():
+            return False
+        try:
+            return subprocess.run(
+                [str(py), "-c", "import ptts, numpy, safetensors, huggingface_hub"],
+                capture_output=True, timeout=10, check=False).returncode == 0
+        except Exception:
+            return False
 
     # ---- settings resolution ------------------------------------------------------------------
     def _model(self, model: Optional[str] = None) -> str:
@@ -268,17 +283,30 @@ class PhononTTSProvider(TTSProvider):
         return result["voice"], bool(result["is_blend"]), result.get("forward")
 
     def _run_sidecar(self, op: str, payload: dict) -> dict:
+        """One request to the long-lived worker (restarted on failure)."""
         py = venv_python()
         if not py.is_file():
             raise PhononError(f"phonon sidecar venv missing: run `hermes phonon install` ({py})")
-        try:
-            proc = subprocess.run([str(py), str(sidecar_script()), op], input=json.dumps(payload),
-                                  capture_output=True, text=True, check=False)
-        except OSError as exc:
-            raise PhononError(f"phonon sidecar failed to start: {exc}") from None
-        if proc.returncode != 0:
-            raise PhononError(proc.stderr.strip() or f"sidecar {op} failed")
-        return json.loads(proc.stdout)
+        with self._worker_lock:
+            for attempt in range(2):
+                try:
+                    if self._worker is None or self._worker.poll() is not None:
+                        self._worker = subprocess.Popen(
+                            [str(py), str(sidecar_script()), "--worker"],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+                    self._worker.stdin.write(json.dumps({"op": op, "payload": payload}) + "\n")
+                    self._worker.stdin.flush()
+                    line = self._worker.stdout.readline()
+                    if not line:
+                        raise PhononError(self._worker.stderr.read().strip() or f"sidecar {op} failed")
+                    resp = json.loads(line)
+                    if not resp.get("ok"):
+                        raise PhononError(resp.get("error") or f"sidecar {op} failed")
+                    return resp["result"]
+                except PhononError:
+                    if attempt: raise
+                    self._worker = None
 
     def _cfg_coef(self, voice: str, *, precomputed: bool = False) -> Optional[float]:
         """Only forwarded when configured (0/empty = leave ptts' own default). ptts 0.10.0
@@ -369,7 +397,7 @@ class PhononTTSProvider(TTSProvider):
         if self._device():
             ctor["device"] = self._device()
         resolved = voice or self._setting("voice", None) or DEFAULT_VOICE
-        if "+" not in resolved and ":" not in resolved:
+        if "+" not in resolved and ":" not in resolved and not _catalog_resolved:
             resolved = self._voice(resolved)  # validates named voices via list_voices()
         kwargs: dict[str, Any] = {"voice": resolved,
                                   "temperature": self._temperature()}
@@ -394,13 +422,16 @@ class PhononTTSProvider(TTSProvider):
         path = Path(output_path)
         if path.suffix.lower() != ".wav":
             path = path.with_suffix(".wav")
-        chosen_voice, is_blend, forward = self._resolve_voice(voice)
-        ctor, kwargs = self.synth_kwargs(voice=chosen_voice, model=model, speed=speed,
+        # Single effective catalog, forwarded in the payload; the sidecar
+        # validates it (and materializes blends) before any engine work.
+        raw_voice = (voice or self._setting("voice", None) or DEFAULT_VOICE).strip()
+        entries = parse_voice_string(raw_voice) if ("+" in raw_voice or ":" in raw_voice) else None
+        is_blend = bool(entries and len(entries) > 1)
+        ctor, kwargs = self.synth_kwargs(voice=raw_voice, model=model, speed=speed,
                                          precomputed=is_blend, _catalog_resolved=True)
-        if forward:
-            ctor["voice_catalog"] = forward
         payload = {"text": text, "output": str(path), "ctor": ctor, "kwargs": kwargs,
-                   "voice": chosen_voice, "is_blend": is_blend, "threads": self._threads()}
+                   "voice": raw_voice, "is_blend": is_blend,
+                   "voice_catalog": self._voice_catalog(), "threads": self._threads()}
         try:
             result = self._run_sidecar("synth", payload)
         except PhononError as exc:
