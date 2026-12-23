@@ -297,7 +297,11 @@ def _wait_absent_darwin(cfg, run, attempts=10) -> bool:
     A substring match anywhere (e.g. inside a loaded job's path) or any
     other error fails closed."""
     target = f"{_domain()}/{cfg.label}"
-    expected = f'Could not find service "{cfg.label}" in domain'
+    # Real diagnostic (observed live): `Could not find service "<label>"
+    # in domain for user gui: <uid>` — require the complete line for this
+    # label and this GUI domain, not a bare prefix or a near-miss.
+    uid = _domain().rsplit(":", 1)[-1]
+    expected = f'Could not find service "{cfg.label}" in domain for user gui: {uid}'
     for _ in range(attempts):
         r = run(["launchctl", "print", target], check=False, capture_output=True)
         if r.returncode == 113 and expected in [
