@@ -393,7 +393,10 @@ def test_warm_overlap_single_thread(monkeypatch, tmp_path):
     prov.warm(); assert entered.wait(2)
     assert prov._warming is True
     prov.warm()  # second call while warming: no second thread
-    time.sleep(0.15)
+    for _ in range(40):  # poll, not a fixed sleep: the prime thread finishes in ~50 ms
+        if not prov._warming:
+            break
+        time.sleep(0.05)
     assert prov._warming is False
 
 
