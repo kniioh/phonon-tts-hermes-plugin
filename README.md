@@ -90,8 +90,8 @@ hermes phonon status
 
 Then opt in as above (`tts.provider: phonon`). The Git install places
 the plugin under the profile's plugins directory; `hermes phonon
-install` still builds the sidecar venv per `HERMES_HOME`. No
-Hermes-venv packages are installed.
+install` builds the shared daemon service (one venv, shared by all
+profiles). No Hermes-venv packages are installed.
 
 ## Provisional catalog install
 
@@ -100,11 +100,11 @@ not submitted, tagged, or released). A provisional catalog install
 installs the exact Git pin in that draft, then needs the same steps
 above: enable, `hermes phonon install`, opt in with
 `tts.provider: phonon`. Catalog install alone does not build the
-sidecar venv (`python_runtime: external`).
+daemon service (`python_runtime: external`).
 
-## Sidecar dependencies
+## Daemon dependencies
 
-`requirements.txt` is the sole sidecar dependency declaration:
+`requirements.txt` is the sole daemon dependency declaration:
 
 | Package | Constraint | Tested resolved (macOS arm64, Python 3.12) |
 |---|---|---|
@@ -114,18 +114,20 @@ sidecar venv (`python_runtime: external`).
 | huggingface_hub | `>=0.24,<3` | 2.8.0 |
 
 Wheels come from PyPI via `uv pip install -r requirements.txt` into
-`$HERMES_HOME/phonon-venv` (Python 3.12). No `pyproject.toml`, no
-`python_dependencies`, nothing installed into the Hermes venv.
+the service venv under `~/Library/Application Support/hermes-phonon-tts/.venv`
+(macOS) or `~/.local/share/hermes-phonon-tts/.venv` (Linux) (Python 3.12).
+No `pyproject.toml`, no `python_dependencies`, nothing installed into
+the Hermes venv.
 `hermes plugins validate PATH --install-deps` proves the external/uv
 check only; it does not install these packages. The fresh-install
 proof is `hermes phonon install` followed by `hermes phonon status`.
 
 ## Disclosure
 
-- Inference is local, in a long-lived sidecar worker. The plugin
-  spawns only argv-only `uv` and sidecar-Python subprocesses (no
-  shell); no ptts/numpy/safetensors/huggingface_hub import happens in
-  the Hermes process.
+- Inference is local, in a single always-on daemon (HTTP loopback on
+  8771). The plugin spawns only argv-only `uv` and daemon-Python
+  subprocesses (no shell); no ptts/numpy/safetensors/huggingface_hub
+  import happens in the Hermes process.
 - First use lazily downloads, from Hugging Face, model weights,
   voice-catalog metadata (`voices.jsonl`), and missing voice
   embeddings into the shared HF cache. Later renders reuse the
@@ -134,20 +136,21 @@ proof is `hermes phonon install` followed by `hermes phonon status`.
   `~/.cache/hermes/phonon-blends/`, keyed by content hash.
 - The default public model (`gradium/phonon-31m-en`) needs no
   credentials. Gated checkpoints (e.g. `40m-multilingual`, CC BY-NC)
-  are **not part of the catalog-supported set**: Hermes has no
-  Hugging Face credential route, and the plugin reads no credential
-  store itself (the sidecar's `huggingface_hub` performs the implicit
-  Hub credential-store / `HF_TOKEN` lookup any Hub client would).
-  Until a Hermes Hub credential route exists, use a public checkpoint
-  for catalog installs; gated use is a user-side `hf auth login`
+  are **not part of the catalog-supported set**: the daemon reads the
+  user's own Hugging Face credential store (`$HF_HOME/token`, written
+  by `hf auth login`) via huggingface_hub's native lookup — no
+  plugin-owned credential config. Until a Hermes Hub credential route
+  exists, use a public checkpoint for catalog installs; gated use is a
+  user-side `hf auth login`
   outside Hermes routing, documented here only as a limitation, not
   a catalog-supported path.
 - Blend caches and voice-catalog caches are per-lease; `release()`
-  clears the in-memory caches. `PHONON_PYTHON` overrides the sidecar
-  Python; without it, `$HERMES_HOME/phonon-venv/bin/python` is used.
+  clears the in-memory caches. The daemon Python is the service venv
+  (`~/Library/Application Support/hermes-phonon-tts/.venv`, macOS).
 - Limitations: tested on macOS arm64 (Python 3.12, Hermes v1.0.8);
   Linux untested in this build. `speed` is a soft, saturating
-  conditioner, not a clock. Streaming is not opted into.
+  conditioner, not a clock. Streaming is opted in (one HTTP request
+  per sentence, raw PCM).
 
 ## SDK / legacy registration
 
