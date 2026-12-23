@@ -52,6 +52,15 @@ so each profile home needs its own install):
    mix metadata and embeddings from different revisions. Local catalogs
    (JSONL/folder) never fall back to the Hub.
 
+   **Cold load waits, up to a point.** The first render with a new voice or
+   blend waits on the download (60 s per attempt, one retry), so a slow
+   first render usually succeeds once the cache is warm. A download that
+   exceeds the deadline or fails (offline, gated, bad revision) fails that
+   render instead of waiting indefinitely. Hermes' `warm()` pre-render primes
+   the *configured* voice only — per-call voice overrides still pay their
+   first download. To prime a blend ahead of time, do one throwaway render
+   with it after `hermes phonon install`.
+
 ## Install (Git URL)
 
 ```bash
