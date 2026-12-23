@@ -784,7 +784,7 @@ def test_uninstall_absent_via_print_text_succeeds(monkeypatch, tmp_path):
     cfg.plist_path.parent.mkdir(parents=True, exist_ok=True)
     cfg.plist_path.write_text("x")
     def run(cmd, **kw):  # absent: rc 113 + exact live diagnostic incl. GUI uid
-        uid = svc._domain().rsplit(":", 1)[-1]
+        uid = __import__("os").getuid()
         return CP(cmd, 113, stdout=b"", stderr=f'Bad request.\nCould not find service "{cfg.label}" in domain for user gui: {uid}'.encode())
     svc.uninstall(cfg, purge=False, run=run)
     assert not cfg.plist_path.exists()
