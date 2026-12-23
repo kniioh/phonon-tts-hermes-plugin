@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from agent.tts_provider import TTSProvider
-from .blend import BlendError, blend_voices
+from .blend import BlendError, blend_voices, catalog_roots_for
 
 Setting = Callable[[str, Any], Any]
 logger = logging.getLogger(__name__)
@@ -181,6 +181,8 @@ class PhononTTSProvider(TTSProvider):
         self._setting = setting
         self._voice_cache: Optional[list[dict[str, Any]]] = None
         self._voice_cache_key: Optional[str] = None
+        self._lock = threading.RLock()
+        self._warming = False
 
     # ---- identity ---------------------------------------------------------------------------
     @property
@@ -256,7 +258,8 @@ class PhononTTSProvider(TTSProvider):
         if len(entries) == 1:
             return self._voice(entries[0]["voice"]), False
         try:
-            return str(blend_voices(entries)), True
+            return str(blend_voices(entries, catalog_roots=catalog_roots_for(self._voice_catalog()),
+                                    voice_catalog=self._voice_catalog())), True
         except BlendError as exc:
             raise PhononError(str(exc)) from None
 
@@ -372,8 +375,8 @@ class PhononTTSProvider(TTSProvider):
         """Cached ptts.TTS keyed by constructor kwargs (model load is the slow part)."""
         key = tuple(sorted((k, str(v)) for k, v in ctor.items() if k != "conditions"))
         if getattr(self, "_tts_cache_key", None) == key and getattr(self, "_tts_obj", None) is not None:
-            if ctor.get("conditions"):
-                self._tts_obj.set_conditions(ctor["conditions"])
+            # set_conditions replaces; neutral renders must clear a prior delta.
+            self._tts_obj.set_conditions(ctor.get("conditions") or {})
             return self._tts_obj
         import ptts
         if self._threads():
@@ -402,12 +405,20 @@ class PhononTTSProvider(TTSProvider):
         ctor, kwargs = self.synth_kwargs(voice=chosen_voice, model=model, speed=speed,
                                          precomputed=is_blend)
         try:
-            tts = self._tts(ctor)
-            if is_blend:
-                tts.add_voice("blend", chosen_voice)
-                kwargs["voice"] = "blend"
-            wave_f32 = tts.synth(text, **kwargs)
+            with self._lock:
+                tts = self._tts(ctor)
+                if is_blend:
+                    name = Path(chosen_voice).stem
+                    tts.add_voice(name, chosen_voice)
+                    kwargs["voice"] = name
+                wave_f32 = tts.synth(text, **kwargs)
         except Exception as exc:
+            if "gated" in str(exc).lower() or "GatedRepo" in str(exc):
+                repo = (self._model(model) or "").removeprefix("hf://")
+                raise PhononError(
+                    f"Phonon model {repo} is gated on Hugging Face: accept its terms at "
+                    f"https://huggingface.co/{repo.split('@')[0]} with the signed-in account "
+                    f"(`hf auth whoami`), run `hf auth login` (or set HF_TOKEN), then retry.") from None
             raise PhononError(f"ptts synth failed: {exc}") from None
         import numpy as np
         pcm = np.clip(wave_f32, -1.0, 1.0)
@@ -425,11 +436,17 @@ class PhononTTSProvider(TTSProvider):
         if not self.is_available():
             return
 
+        if self._warming:
+            return
+        self._warming = True
+
         def _prime() -> None:
             try:
                 with tempfile.TemporaryDirectory(prefix="phonon-tts-warm-") as tmp:
                     self.synthesize("Hello.", str(Path(tmp) / "warm.wav"))
             except Exception as exc:  # warm is best-effort by contract
                 logger.debug("phonon-tts: warm render failed: %s", exc)
+            finally:
+                self._warming = False
 
         threading.Thread(target=_prime, name="phonon-warm", daemon=True).start()

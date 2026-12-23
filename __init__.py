@@ -1,7 +1,7 @@
-"""phonon-tts: local Phonon text-to-speech for Hermes Agent through the `ptts` CLI.
+"""phonon-tts: local Phonon text-to-speech for Hermes Agent through the `ptts` Python API.
 
-Nothing leaves the machine: ptts runs fully local (weights auto-download to the shared
-Hugging Face cache on first use). Opt in per profile with ``tts.provider: phonon``.
+Speech inference is local (weights auto-download to the shared Hugging Face
+cache on first use). Opt in per profile with ``tts.provider: phonon``.
 """
 
 from __future__ import annotations

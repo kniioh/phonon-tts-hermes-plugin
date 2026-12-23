@@ -9,7 +9,7 @@ numbers, times, dates and phone numbers aloud, per-profile model/voice/seed sett
 1. Install the Python API into the Hermes venv (no CLI binary needed):
 
    ```bash
-   uv pip install --python ~/.hermes/hermes-agent/.venv/bin/python ptts   # verified against ptts 0.10.0
+   uv pip install --python ~/.hermes/hermes-agent/.venv/bin/python -r requirements.txt   # ptts 0.10.0 + numpy + safetensors
    ```
 
 2. Put this directory at `~/.hermes/plugins/phonon-tts/` (survives `hermes update`; no git
@@ -136,5 +136,6 @@ Unit tests mock `ptts.TTS` (no live model, no network):
 cd ~/.hermes/plugins/phonon-tts && uv run --with pytest --with numpy --with ptts --with safetensors python -m pytest tests/
 ```
 
-19 tests: settings resolution/precedence, rewrites forwarding, voice resolution, model aliases,
-speed→duration mapping, gated-error mapping, catalog parsing, synthesize temp-file handling.
+22 tests: settings resolution/precedence, rewrites forwarding, voice resolution, model aliases,
+speed→duration mapping, gated-error mapping, catalog parsing, synthesize temp-file handling,
+engine-cache condition reset, catalog-root resolution.

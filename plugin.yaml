@@ -8,7 +8,7 @@ license: MIT
 tags: [tts, voice, local, phonon, ptts]
 requires_hermes: ">=0.22.2"
 platforms: [macos, linux]
-# ptts is a native CLI (Rust); the plugin itself uses only the standard library inside Hermes.
+# Runtime dependencies: ptts (native), numpy, safetensors — see requirements.txt.
 provides_tools: []
 provides_hooks: []
 config_schema:

@@ -1,0 +1,3 @@
+ptts==0.10.0
+numpy
+safetensors

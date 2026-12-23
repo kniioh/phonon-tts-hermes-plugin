@@ -159,7 +159,7 @@ class FakeTTS:
         pass
     def synth(self, text, **kwargs):
         if self.fail:
-            raise RuntimeError("gated on Hugging Face")
+            raise RuntimeError("boom")
         import numpy as np
         return np.full(2400, 0.1, dtype=np.float32)
 
@@ -215,6 +215,45 @@ def test_blend_averages_and_caches(tmp_path):
                         cache_dir=tmp_path / "cache") == out
     assert blend_voices([{"voice": str(a), "weight": 0.5}, {"voice": str(b), "weight": 0.5}],
                         cache_dir=tmp_path / "cache") != out
+
+
+def test_tts_cache_resets_conditions_on_neutral(monkeypatch):
+    import sys, types
+    calls = []
+    class FakeEngine:
+        def __init__(self, *a, **k): pass
+        def set_conditions(self, conditions): calls.append(conditions)
+        def synth(self, text, **k):
+            import numpy as np; return np.zeros(2400, dtype=np.float32)
+        def add_voice(self, *a, **k): pass
+    fake = types.ModuleType("ptts"); fake.TTS = FakeEngine; fake.set_num_threads = lambda n: None
+    monkeypatch.setitem(sys.modules, "ptts", fake)
+    prov = make_provider()
+    prov.synthesize("Hi", "/tmp/x.wav", speed=1.5)
+    prov.synthesize("Hi", "/tmp/x.wav", speed=1.0)
+    assert calls[-1] == {}          # neutral clears the prior delta
+    assert any(c.get("duration_delta") for c in calls)   # 1.5x applied
+
+
+def test_synthesize_gated_error_is_actionable(tmp_path, monkeypatch):
+    prov = catalog_provider(CATALOG)
+    monkeypatch.setattr(pp.PhononTTSProvider, "_tts", lambda self, ctor: _GatedTTS())
+    with pytest.raises(pp.PhononError, match="gated on Hugging Face.*accept its terms"):
+        prov.synthesize("Hello", str(tmp_path / "reply.wav"))
+
+
+class _GatedTTS:
+    def set_conditions(self, c): pass
+    def synth(self, text, **k):
+        raise RuntimeError("GatedRepo: not in the authorized list")
+
+
+def test_catalog_roots_for_local_and_hf(monkeypatch, tmp_path):
+    from phonon_tts.blend import catalog_roots_for
+    assert catalog_roots_for("") is None
+    (tmp_path / "voices.jsonl").write_text("{}\n")
+    assert catalog_roots_for(str(tmp_path)) == [tmp_path]
+    assert catalog_roots_for(str(tmp_path / "missing")) == []
 
 
 def test_parse_voice_string():
