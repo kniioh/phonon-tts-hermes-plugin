@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from agent.tts_provider import TTSProvider
-from .blend import BlendError, blend_voices, catalog_roots_for
+from .blend import BlendError, Catalog, blend_voices, effective_voice_catalog, resolve_catalog
 
 Setting = Callable[[str, Any], Any]
 logger = logging.getLogger(__name__)
@@ -112,42 +112,6 @@ def duration_delta(speed: Optional[float]) -> Optional[float]:
     return round(max(DELTA_MIN, min(DELTA_MAX, delta)), 3)
 
 
-def parse_voice_catalog(stdout: str) -> list[dict[str, Any]]:
-    """Parse ``ptts --list-voices`` output: ``name<TAB>lang<TAB>voice_id<TAB>description`` per
-    line (INFO logs go to stderr; any line with fewer than 3 tab fields is skipped)."""
-    entries: list[dict[str, Any]] = []
-    for line in stdout.splitlines():
-        fields = line.split("\t")
-        if len(fields) < 3:
-            continue
-        name, lang, voice_id = (f.strip() for f in fields[:3])
-        if not name or not voice_id:
-            continue
-        entry: dict[str, Any] = {"id": name, "display": name, "language": lang, "voice_id": voice_id}
-        if len(fields) > 3 and fields[3].strip():
-            entry["description"] = fields[3].strip()
-        entries.append(entry)
-    return entries
-
-
-def map_ptts_error(stderr: str, *, model: str, voice: str, rc: int) -> PhononError:
-    """Turn a failed ptts run into an actionable PhononError (gated repo, unknown voice, other)."""
-    lines = [ln.strip() for ln in (stderr or "").splitlines() if ln.strip()]
-    tail = next((ln for ln in reversed(lines) if ln.lower().startswith("error")),
-                lines[-1] if lines else f"(no output, exit {rc})")
-    if "GatedRepo" in stderr or "not in the authorized list" in stderr:
-        repo = model[len("hf://"):] if model.startswith("hf://") else model
-        return PhononError(f"Phonon model {model} is gated on Hugging Face: accept its terms at "
-                           f"https://huggingface.co/{repo.split('@')[0]} with the signed-in account "
-                           "(`hf auth whoami`), run `hf auth login` (or set HF_TOKEN), then retry. "
-                           f"ptts said: {tail}")
-    if "no voice" in tail.lower():
-        return PhononError(f"ptts does not know voice {voice!r} (the model's own voices plus the "
-                           "voice catalog are accepted; `ptts --list-voices` lists the catalog). "
-                           f"ptts said: {tail}")
-    return PhononError(f"ptts failed (exit {rc}): {tail}")
-
-
 def parse_voice_string(value: str) -> list[dict[str, object]]:
     """``"Brooklyn"`` -> single; ``"Brooklyn:0.7+Zoey:0.3"`` -> weighted blend;
     bare names default to weight 1.0 (``"Brooklyn+Zoey"`` = 50/50)."""
@@ -183,6 +147,7 @@ class PhononTTSProvider(TTSProvider):
         self._voice_cache_key: Optional[str] = None
         self._lock = threading.RLock()
         self._warming = False
+        self._warm_lock = threading.Lock()
 
     # ---- identity ---------------------------------------------------------------------------
     @property
@@ -209,23 +174,43 @@ class PhononTTSProvider(TTSProvider):
     def default_voice(self) -> Optional[str]:
         return str(self._setting("voice", None) or DEFAULT_VOICE)
 
-    def _voice(self, voice: Optional[str] = None) -> str:
+    def _catalog(self) -> Catalog:
+        try:
+            return resolve_catalog(self._voice_catalog())
+        except BlendError as exc:
+            raise PhononError(str(exc)) from None
+
+    def _voice(self, voice: Optional[str] = None, *, catalog: Catalog | None = None) -> str:
         chosen = (voice or self._setting("voice", None) or DEFAULT_VOICE).strip()
-        if "+" in chosen or (":" in chosen and not chosen.startswith(".")):
+        if "+" in chosen or ":" in chosen:
             entries = parse_voice_string(chosen)
             if len(entries) > 1:
                 try:
-                    return str(blend_voices(entries))
+                    return str(blend_voices(entries, catalog=catalog))
                 except BlendError as exc:
                     raise PhononError(str(exc)) from None
             chosen = str(entries[0]["voice"])
-        catalog = self.list_voices()
-        if (catalog and chosen != DEFAULT_VOICE and not chosen.endswith(_VOICE_PATHISH)
+        if chosen.endswith(".safetensors") and Path(chosen).is_file():
+            return chosen  # direct path: no catalog/Hub lookup
+        if catalog is not None:
+            if catalog.repo:
+                if (chosen != DEFAULT_VOICE and not chosen.endswith(_VOICE_PATHISH)
+                        and "/" not in chosen and chosen not in catalog.manifest):
+                    raise PhononError(f"unknown Phonon voice {chosen!r}: not in pinned "
+                                      f"catalog {catalog.pinned} and not the checkpoint's "
+                                      f"'{DEFAULT_VOICE}' voice")
+            elif (chosen != DEFAULT_VOICE and not chosen.endswith(_VOICE_PATHISH)
+                    and "/" not in chosen and chosen not in catalog.index):
+                raise PhononError(f"unknown Phonon voice {chosen!r}: not in local "
+                                  f"catalog {catalog.forward!r} (missing or escaping child)")
+            return chosen
+        catalog_entries = self.list_voices()
+        if (catalog_entries and chosen != DEFAULT_VOICE and not chosen.endswith(_VOICE_PATHISH)
                 and "/" not in chosen
-                and chosen not in {e["id"] for e in catalog}
-                and chosen not in {e["voice_id"] for e in catalog}):
+                and chosen not in {e["id"] for e in catalog_entries}
+                and chosen not in {e["voice_id"] for e in catalog_entries}):
             raise PhononError(f"unknown Phonon voice {chosen!r}: not a catalog voice name or id "
-                              f"({len(catalog)} in the catalog) and not the checkpoint's "
+                              f"({len(catalog_entries)} in the catalog) and not the checkpoint's "
                               f"'{DEFAULT_VOICE}' voice; `ptts.catalog_voices()` lists them")
         # Path-like or checkpoint-bundled names pass through; ptts validates at run time.
         return chosen
@@ -248,18 +233,35 @@ class PhononTTSProvider(TTSProvider):
         return value if value > 0 else None
 
     def _resolve_voice(self, voice: Optional[str] = None) -> tuple[str, bool]:
-        """Voice string -> (``-v`` argument, is_blend). A single entry is a plain
+        """Voice string -> (synth ``voice`` kwarg, is_blend). A single entry is a plain
         voice; 2+ entries blend into a cached .safetensors (still precomputed,
         so CFG stays 1.0-only — see _cfg_coef)."""
         raw = (voice or self._setting("voice", None) or DEFAULT_VOICE).strip()
+        entries = parse_voice_string(raw) if ("+" in raw or ":" in raw) else None
+        # One classification decides catalog resolution: direct .safetensors paths
+        # and the checkpoint `default` need no catalog; everything else does.
+        # An explicit voice_catalog still resolves for named voices.
+        if entries and len(entries) > 1:
+            is_direct = all(
+                str(e["voice"]).endswith(".safetensors") and Path(str(e["voice"])).is_file()
+                for e in entries)
+            needs_catalog = not is_direct
+        elif entries:
+            is_direct = str(entries[0]["voice"]).endswith(".safetensors") \
+                and Path(str(entries[0]["voice"])).is_file()
+            needs_catalog = not is_direct and str(entries[0]["voice"]) != DEFAULT_VOICE
+        else:
+            is_direct = _voice_pathish(raw)
+            needs_catalog = not is_direct and raw != DEFAULT_VOICE
+        cat = self._catalog() if needs_catalog or (self._voice_catalog() and not is_direct) else None
         if "+" not in raw and ":" not in raw:
-            return self._voice(raw), False
-        entries = parse_voice_string(raw)
+            return self._voice(raw, catalog=cat), False, cat
+        if entries is None:
+            entries = parse_voice_string(raw)
         if len(entries) == 1:
-            return self._voice(entries[0]["voice"]), False
+            return self._voice(entries[0]["voice"], catalog=cat), False, cat
         try:
-            return str(blend_voices(entries, catalog_roots=catalog_roots_for(self._voice_catalog()),
-                                    voice_catalog=self._voice_catalog())), True
+            return str(blend_voices(entries, catalog=cat)), True, cat
         except BlendError as exc:
             raise PhononError(str(exc)) from None
 
@@ -313,7 +315,11 @@ class PhononTTSProvider(TTSProvider):
         entries: list[dict[str, Any]] = []
         try:
             import ptts
-            kwargs = {"catalog": key} if key else {}
+            try:
+                pinned = effective_voice_catalog(key) if key else None
+            except Exception:
+                pinned = None
+            kwargs = {"catalog": pinned or key or ptts.DEFAULT_VOICE_CATALOG}
             try:
                 raw = ptts.catalog_voices(**kwargs)
             except TypeError:
@@ -345,7 +351,8 @@ class PhononTTSProvider(TTSProvider):
         return value if value > 0 else 1.0
 
     def synth_kwargs(self, *, voice: Optional[str] = None, model: Optional[str] = None,
-                     speed: Optional[float] = None, precomputed: bool = False) -> dict[str, Any]:
+                     speed: Optional[float] = None, precomputed: bool = False,
+                     catalog: Catalog | None = None, _catalog_resolved: bool = False) -> dict[str, Any]:
         """(TTS constructor kwargs, synth kwargs) for one render (pure apart from settings)."""
         chosen_model = self._model(model)
         if speed is None:
@@ -358,13 +365,16 @@ class PhononTTSProvider(TTSProvider):
             ctor["quant"] = self._quant()
         if self._device():
             ctor["device"] = self._device()
-        if self._voice_catalog():
-            ctor["voice_catalog"] = self._voice_catalog()
-        kwargs: dict[str, Any] = {"voice": self._voice(voice),
+        cat = catalog
+        if self._voice_catalog() and not _catalog_resolved:
+            cat = self._catalog()  # fatal on failure: never a floating hf:// catalog
+        if cat is not None and cat.forward:
+            ctor["voice_catalog"] = cat.forward
+        kwargs: dict[str, Any] = {"voice": self._voice(voice, catalog=cat),
                                   "temperature": self._temperature()}
         if self._seed() is not None:
             kwargs["seed"] = self._seed()
-        cfg = self._cfg_coef(self._voice(voice), precomputed=precomputed)
+        cfg = self._cfg_coef(self._voice(voice, catalog=cat), precomputed=precomputed)
         if cfg is not None:
             kwargs["cfg_coef"] = cfg
         if delta is not None:
@@ -401,14 +411,15 @@ class PhononTTSProvider(TTSProvider):
         path = Path(output_path)
         if path.suffix.lower() != ".wav":
             path = path.with_suffix(".wav")
-        chosen_voice, is_blend = self._resolve_voice(voice)
+        chosen_voice, is_blend, cat = self._resolve_voice(voice)
         ctor, kwargs = self.synth_kwargs(voice=chosen_voice, model=model, speed=speed,
-                                         precomputed=is_blend)
+                                         precomputed=is_blend, catalog=cat,
+                                         _catalog_resolved=True)
         try:
             with self._lock:
                 tts = self._tts(ctor)
                 if is_blend:
-                    name = Path(chosen_voice).stem
+                    name = Path(chosen_voice).stem  # blend-<hash> (unique per cache key)
                     tts.add_voice(name, chosen_voice)
                     kwargs["voice"] = name
                 wave_f32 = tts.synth(text, **kwargs)
@@ -436,9 +447,10 @@ class PhononTTSProvider(TTSProvider):
         if not self.is_available():
             return
 
-        if self._warming:
-            return
-        self._warming = True
+        with self._warm_lock:
+            if self._warming:
+                return
+            self._warming = True
 
         def _prime() -> None:
             try:
@@ -447,6 +459,11 @@ class PhononTTSProvider(TTSProvider):
             except Exception as exc:  # warm is best-effort by contract
                 logger.debug("phonon-tts: warm render failed: %s", exc)
             finally:
+                with self._warm_lock:
+                    self._warming = False
+        try:
+            threading.Thread(target=_prime, name="phonon-warm", daemon=True).start()
+        except Exception:
+            with self._warm_lock:
                 self._warming = False
-
-        threading.Thread(target=_prime, name="phonon-warm", daemon=True).start()
+            raise
