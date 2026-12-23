@@ -18,7 +18,7 @@ provides_hooks: []
 config_schema:
   checkpoint:
     type: str
-    default: hf://gradium/phonon-31m-en
+    default: 31m-en
     label: Checkpoint (model)
     description: "Which model to use: a short name (31m-en, 40m-en, 40m-fr, 40m-de, 40m-es, 40m-pt, 40m-multilingual), an hf://owner/name[@revision] repo, or a local folder. 40m-multilingual is gated (CC BY-NC): accept its terms on huggingface.co and run `hf auth login`. tts.model, when set, wins. Named checkpoint because Hermes plugin settings reserve the key name model."
   voice:

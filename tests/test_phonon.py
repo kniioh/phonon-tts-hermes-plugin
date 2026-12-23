@@ -32,7 +32,7 @@ def _sk(prov, **kw):
 
 def test_defaults_build_expected_ctor():
     ctor, kwargs = _sk(make_provider())
-    assert ctor["model"] == pp.DEFAULT_MODEL
+    assert ctor["model"] == "hf://gradium/phonon-31m-en"  # shorthand default resolves to the URL
     assert kwargs["voice"] == "default"
     assert ctor["lang"] == "en"
     assert ctor["rewrites"] == "all"          # our default, not ptts' `default`

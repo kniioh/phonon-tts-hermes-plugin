@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 
 MAX_TEXT_HINT = 4000       # Hermes pre-chunks; this only guards against pathological input
 
-DEFAULT_MODEL = "hf://gradium/phonon-31m-en"
+DEFAULT_MODEL = "31m-en"
 DEFAULT_VOICE = "default"
 DEFAULT_REWRITES = "all"   # ptts' own default is `default`; we ship `all` (see README)
 DEFAULT_TEMPERATURE = 0.3
