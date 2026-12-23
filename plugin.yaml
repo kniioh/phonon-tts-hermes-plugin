@@ -1,18 +1,14 @@
 name: phonon-tts
-version: 0.1.0
+version: 0.2.0
 manifest_version: 2
 api_version: 1
-description: "Local Phonon text-to-speech through the ptts CLI: tts.provider phonon, 165 catalog voices across 15 languages, word rewrites that read numbers, times, dates and phone numbers aloud, per-profile model/voice/seed settings, nothing leaves the machine."
+description: "Local Phonon text-to-speech through the ptts Python API: tts.provider phonon, 165 catalog voices across 15 languages, word rewrites that read numbers, times, dates and phone numbers aloud, per-profile model/voice/seed settings, nothing leaves the machine."
 author: "Kari"
 license: MIT
 tags: [tts, voice, local, phonon, ptts]
 requires_hermes: ">=0.22.2"
 platforms: [macos, linux]
 # ptts is a native CLI (Rust); the plugin itself uses only the standard library inside Hermes.
-external_dependencies:
-  - name: ptts
-    check: "ptts --version"
-    install: "macOS: brew install gradium-ai/tap/ptts. Otherwise see https://huggingface.co/gradium"
 provides_tools: []
 provides_hooks: []
 config_schema:

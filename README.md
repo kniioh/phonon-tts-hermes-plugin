@@ -1,18 +1,17 @@
-# phonon-tts — local Phonon speech for Hermes Agent (ptts subprocess)
+# phonon-tts — local Phonon speech for Hermes Agent (ptts Python API)
 
 Hermes TTS plugin for [Phonon](https://huggingface.co/gradium) via the [`ptts`](https://github.com/gradium-ai)
-CLI: fully local inference, 165 catalog voices across 15 languages, word rewrites that read
+Python API: fully local inference, 165 catalog voices across 15 languages, word rewrites that read
 numbers, times, dates and phone numbers aloud, per-profile model/voice/seed settings.
 
 `Kokoro-MLX stays the Hermes default`; this plugin is opt-in per profile.
 
 ## Install
 
-1. Install the engine (macOS):
+1. Install the Python API (no CLI binary needed):
 
    ```bash
-   brew install gradium-ai/tap/ptts   # verified against ptts 0.10.0
-   ptts --version
+   pip install ptts   # verified against ptts 0.10.0
    ```
 
 2. Put this directory at `~/.hermes/plugins/phonon-tts/` (survives `hermes update`; no git
@@ -42,8 +41,8 @@ numbers, times, dates and phone numbers aloud, per-profile model/voice/seed sett
 
 ## Voices
 
-`ptts --list-voices` prints the current catalog (165 voices at the ptts-pinned default catalog
-revision; `language` column, tab-separated `name / lang / voice_id / description`). `tts.voice`
+`ptts.catalog_voices()` lists the current catalog (165 voices at the ptts-pinned default catalog
+revision). `tts.voice`
 or `settings.voice` accepts a catalog **name** (`Zoey`, `Maeve`, `Easton`…), a catalog **voice
 id**, the checkpoint's own `default` voice (the default), or a path to a `.safetensors` voice or
 a ~10 s audio file to clone. An unknown name fails loudly with the catalog count instead of
@@ -56,7 +55,7 @@ not the checkpoint's 'default' voice; `ptts --list-voices` lists them
 
 ## Rewrites
 
-`--rewrites` controls which normalization rules run before tokenizing (numbers, currency,
+`TTS(rewrites=…)` controls which normalization rules run before tokenizing (numbers, currency,
 codes, emails, urls, abbreviations, elongations, local-dates…). `default` runs those; **`all`
 also reads out phones, times and dates** (`"3:30 pm"`, `"0800 555 1234"`, `"5/11"`) — the
 plugin's default is `all` because agent replies are full of them; `none` (or `lang: none`)
@@ -66,20 +65,20 @@ cosmetic: the same sentence renders byte-differently with `all` vs `default` vs 
 
 ## Settings (`plugins.entries.phonon-tts.settings`)
 
-| Key | Default | ptts flag | Notes |
+| Key | Default | ptts API | Notes |
 |---|---|---|---|
-| `checkpoint` | `hf://gradium/phonon-31m-en` | `-m` | Aliases: `31m-en`, `40m-en`, `40m-fr/-de/-es/-pt`, `40m-multilingual`; or any `hf://owner/name[@rev]` repo or local directory. Named `checkpoint` because Hermes plugin settings reserve the key `model`. |
-| `voice` | `default` | `-v` | See **Voices**. |
-| `rewrites` | `all` | `--rewrites` | See **Rewrites**. |
-| `speed` | `1.0` | `--condition duration_delta=` | Persistent speed multiplier; see **Speed**. Per-call `tts.speed` wins. |
-| `temperature` | `0.3` | `-t` | |
-| `seed` | `0` (= off) | `-s` | Non-zero pins the sampler: same text + settings ⇒ byte-identical WAV. |
-| `cfg_coef` | `0` (= off) | `--cfg-coef` | Only sent when non-zero. ptts 0.10.0 rejects CFG≠1.0 for precomputed-embedding voices (checkpoint `default` + catalog voices): it needs the voice's source audio, so set this only with cloned voices. |
-| `quant` | `q8` | `--quant` | `q8` matches the `model.q8.gguf` shipped in the gradium repos (`q4k` also ships). CPU-only and pins CPU — still faster than Metal at these model sizes (RTF ≈ 0.03 warm). Set `none` for standard weights on GPU. |
-| `lang` | `""` (auto) | `--lang` | ptts requires a language: explicit wins, else derived from the checkpoint name (`phonon-40m-fr` → `fr`, otherwise `en`). `none` = raw tokenizer text (disables rewrites). |
-| `threads` | `0` (= ptts default) | `--threads` | |
-| `voice_catalog` | `""` (ptts default) | `--voice-catalog` | `hf://owner/name[@rev]` or local JSONL/folder; also used by `--list-voices`. |
-| `device` | `""` (= auto) | `--device` | |
+| `checkpoint` | `hf://gradium/phonon-31m-en` | `TTS(model, …)` | Aliases: `31m-en`, `40m-en`, `40m-fr/-de/-es/-pt`, `40m-multilingual`; or any `hf://owner/name[@rev]` repo or local directory. Named `checkpoint` because Hermes plugin settings reserve the key `model`. |
+| `voice` | `default` | `synth(voice=…)` | See **Voices**. |
+| `rewrites` | `all` | `TTS(rewrites=…)` | See **Rewrites**. |
+| `speed` | `1.0` | `set_conditions({duration_delta: …})` | Persistent speed multiplier; see **Speed**. Per-call `tts.speed` wins. |
+| `temperature` | `0.3` | `synth(temperature=…)` | |
+| `seed` | `0` (= off) | `synth(seed=…)` | Non-zero pins the sampler: same text + settings ⇒ byte-identical WAV. |
+| `cfg_coef` | `0` (= off) | `synth(cfg_coef=…)` | Only sent when non-zero. ptts 0.10.0 rejects CFG≠1.0 for precomputed-embedding voices (checkpoint `default` + catalog voices): it needs the voice's source audio, so set this only with cloned voices. |
+| `quant` | `q8` | `TTS(quant=…)` | `q8` matches the `model.q8.gguf` shipped in the gradium repos (`q4k` also ships). CPU-only and pins CPU — still faster than Metal at these model sizes (RTF ≈ 0.03 warm). Set `none` for standard weights on GPU. |
+| `lang` | `""` (auto) | `TTS(lang=…)` | ptts requires a language: explicit wins, else derived from the checkpoint name (`phonon-40m-fr` → `fr`, otherwise `en`). `none` = raw tokenizer text (disables rewrites). |
+| `threads` | `0` (= ptts default) | — (API default) | |
+| `voice_catalog` | `""` (ptts default) | `TTS(voice_catalog=…)` | `hf://owner/name[@rev]` or local JSONL/folder; also used by `--list-voices`. |
+| `device` | `""` (= auto) | `TTS(device=…)` | |
 | `voice_compatible` | `false` | — | Opt-in: gateway converts renders to Opus for Telegram-style voice bubbles. |
 
 Per-call overrides (top-level `tts.voice` / `tts.model` / `tts.speed`) win over the settings.
@@ -104,23 +103,39 @@ still wins over the settings value. Measured on ptts 0.10.0: the sign is right
 ≈20 % shorter (3.28 s → 2.64 s), not half. Treat it as a nudge, not a clock; `speed: 1.0` sends
 no flag at all.
 
+## Voice blends
+
+The `voice` setting is a single string that can blend catalog voices:
+
+```yaml
+voice: "Brooklyn:0.7+Zoey:0.3"   # weighted blend, weights normalize to 1
+voice: "Brooklyn+Zoey"           # bare names = weight 1.0 each -> 50/50
+voice: "Brooklyn"                # single voice, unchanged
+```
+
+Blends weighted-average the `speaker_wavs` `[1, 512, 125]` F32 tensors from the
+`phonon-voices` catalog cache, write a cached `.safetensors` under
+`~/.cache/hermes/phonon-blends/` keyed by a hash of voices+weights, and register
+it with `TTS.add_voice("blend", path)`. CFG caveat: a blend is a precomputed
+embedding, so `cfg_coef` ≠ 1.0 is dropped for blends (same as catalog voices).
+
 ## Engine notes (ptts 0.10.0)
 
-* One `ptts` subprocess per chunk: `ptts [-m checkpoint] [-v voice] --lang <lang>
-  --rewrites <rewrites> [-t temp] [--quant q] [-s seed] [--cfg-coef c] [--threads n]
-  [--device d] [--voice-catalog c] [--condition duration_delta=x] -o <out.wav> <text>`.
-* ptts writes 24 kHz mono int16 WAV only; per the Hermes provider contract the plugin returns
-  the `.wav` path and Hermes converts for MP3/Opus delivery.
-* `is_available()` is `shutil.which("ptts")` — no subprocess, no network, picker-safe.
+* One cached `ptts.TTS(model, lang=…, rewrites=…, quant=…, device=…)` instance
+  per (model, lang, rewrites, quant, device); each chunk calls
+  `synth(text, voice=…, temperature=…, seed=…, cfg_coef=…)` and the float32
+  waveform is written as a 24 kHz mono int16 WAV; per the Hermes provider
+  contract the plugin returns the `.wav` path and Hermes converts for MP3/Opus.
+* `is_available()` is an import check — no model load, no network, picker-safe.
 * Streaming (`streams_pcm`) is not opted into in v1: per-sentence synthesis covers it.
 
 ## Tests
 
-Unit tests mock the subprocess (no live model, no network):
+Unit tests mock `ptts.TTS` (no live model, no network):
 
 ```bash
 cd ~/.hermes/plugins/phonon-tts && uv run --with pytest python -m pytest tests/
 ```
 
-21 tests: settings resolution/precedence, rewrites forwarding, voice resolution, model aliases,
+19 tests: settings resolution/precedence, rewrites forwarding, voice resolution, model aliases,
 speed→duration mapping, gated-error mapping, catalog parsing, synthesize temp-file handling.

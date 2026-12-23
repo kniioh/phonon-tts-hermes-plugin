@@ -1,21 +1,21 @@
-"""Hermes TTS provider that speaks through the local ``ptts`` CLI (Phonon, by Gradium).
+"""Hermes TTS provider through the ``ptts`` Python API (Phonon, by Gradium).
 
-Engine v1 is a per-call subprocess: one ``ptts`` invocation per chunk, writing a WAV file
-(24 kHz mono int16 — verified on ptts 0.10.0), letting Hermes convert for MP3/Opus delivery.
-Model weights download on first use into the shared Hugging Face cache; inference is local.
+One cached ``ptts.TTS`` instance per (model, lang, rewrites, quant, device); each
+chunk calls ``synth()`` and the float32 waveform is written as a 24 kHz mono
+int16 WAV (same output shape as the CLI). Model weights download on first use
+into the shared Hugging Face cache; inference is local.
 
-CLI flags used (verified against ``ptts --help`` on ptts 0.10.0):
-  positional TEXT, -o/--output, -v/--voice, -t/--temperature, -s/--seed, -m/--model,
-  --lang (required by ptts), --rewrites, --quant, --device, --threads, --cfg-coef,
-  --voice-catalog, --condition name=value (speed -> duration_delta), --list-voices.
+API shape (ptts 0.10.0): ``ptts.TTS(model, lang=..., rewrites=..., quant=...,
+device=...)``; ``synth(text, voice=..., temperature=..., seed=..., cfg_coef=...)``
+-> float32 ndarray; ``set_conditions({"duration_delta": ...})`` for speed;
+``ptts.catalog_voices()`` for the voice catalog.
 """
 
 from __future__ import annotations
 
 import logging
 import re
-import shutil
-import subprocess
+import wave
 import tempfile
 import threading
 from pathlib import Path
@@ -27,9 +27,6 @@ from .blend import BlendError, blend_voices
 Setting = Callable[[str, Any], Any]
 logger = logging.getLogger(__name__)
 
-PTTS_BIN = "ptts"
-LIST_TIMEOUT = 30.0        # `ptts --list-voices` resolves the catalog repo, loads no weights
-SYNTH_TIMEOUT = 300.0      # model load (~2 s) + generation on a long chunk
 MAX_TEXT_HINT = 4000       # Hermes pre-chunks; this only guards against pathological input
 
 DEFAULT_MODEL = "hf://gradium/phonon-31m-en"
@@ -196,8 +193,12 @@ class PhononTTSProvider(TTSProvider):
 
     # ---- availability -------------------------------------------------------------------------
     def is_available(self) -> bool:
-        """Pickers call this on every paint: shutil.which only, no subprocess, no network."""
-        return shutil.which(PTTS_BIN) is not None
+        """Pickers call this on every paint: import check only, no model load, no network."""
+        try:
+            import ptts  # noqa: F401
+            return True
+        except ImportError:
+            return False
 
     # ---- settings resolution ------------------------------------------------------------------
     def _model(self, model: Optional[str] = None) -> str:
@@ -302,22 +303,22 @@ class PhononTTSProvider(TTSProvider):
 
     # ---- catalogs ------------------------------------------------------------------------------
     def list_voices(self) -> list[dict[str, Any]]:
-        """The voice catalog from ``ptts --list-voices`` (cached per catalog setting; empty on
-        any failure so synthesis can still proceed with checkpoint voices)."""
+        """Voice catalog via ``ptts.catalog_voices()`` (cached; empty on failure)."""
         key = self._voice_catalog() or ""
         if self._voice_cache is not None and self._voice_cache_key == key:
             return self._voice_cache
         entries: list[dict[str, Any]] = []
         try:
-            argv = [PTTS_BIN, "--list-voices"]
-            if key:
-                argv += ["--voice-catalog", key]
-            proc = subprocess.run(argv, capture_output=True, text=True, timeout=LIST_TIMEOUT)
-            if proc.returncode == 0:
-                entries = parse_voice_catalog(proc.stdout)
-            else:
-                logger.warning("phonon-tts: `%s --list-voices` exited %d", PTTS_BIN, proc.returncode)
-        except (OSError, subprocess.SubprocessError) as exc:
+            import ptts
+            kwargs = {"catalog": key} if key else {}
+            try:
+                raw = ptts.catalog_voices(**kwargs)
+            except TypeError:
+                raw = ptts.catalog_voices()
+            entries = [{"id": v["name"], "display": v["name"], "language": v.get("language"),
+                        "voice_id": v.get("voice_id"), "description": v.get("description")}
+                       for v in raw]
+        except Exception as exc:
             logger.warning("phonon-tts: voice catalog unavailable (%s)", exc)
         self._voice_cache, self._voice_cache_key = entries, key
         return entries
@@ -340,75 +341,78 @@ class PhononTTSProvider(TTSProvider):
             return 1.0
         return value if value > 0 else 1.0
 
-    def build_argv(self, text: str, output_path: str, *, voice: Optional[str] = None,
-                   model: Optional[str] = None, speed: Optional[float] = None,
-                   precomputed: bool = False) -> list[str]:
-        """The exact ptts argv for one render (pure apart from reading settings)."""
+    def synth_kwargs(self, *, voice: Optional[str] = None, model: Optional[str] = None,
+                     speed: Optional[float] = None, precomputed: bool = False) -> dict[str, Any]:
+        """(TTS constructor kwargs, synth kwargs) for one render (pure apart from settings)."""
         chosen_model = self._model(model)
         if speed is None:
             speed = self._speed()
         delta = duration_delta(speed)
-        argv = [PTTS_BIN, "-o", output_path,
-                "-m", chosen_model,
-                "-v", self._voice(voice),
-                "--lang", auto_lang(chosen_model, self._setting("lang", None)),
-                "--rewrites", self._rewrites(),
-                "-t", str(self._temperature())]
-        quant = self._quant()
-        if quant:
-            argv += ["--quant", quant]
-        seed = self._seed()
-        if seed is not None:
-            argv += ["-s", str(seed)]
+        ctor: dict[str, Any] = {"model": chosen_model,
+                                "lang": auto_lang(chosen_model, self._setting("lang", None)),
+                                "rewrites": self._rewrites()}
+        if self._quant():
+            ctor["quant"] = self._quant()
+        if self._device():
+            ctor["device"] = self._device()
+        if self._voice_catalog():
+            ctor["voice_catalog"] = self._voice_catalog()
+        kwargs: dict[str, Any] = {"voice": self._voice(voice),
+                                  "temperature": self._temperature()}
+        if self._seed() is not None:
+            kwargs["seed"] = self._seed()
         cfg = self._cfg_coef(self._voice(voice), precomputed=precomputed)
         if cfg is not None:
-            argv += ["--cfg-coef", str(cfg)]
-        threads = self._threads()
-        if threads is not None:
-            argv += ["--threads", str(threads)]
-        device = self._device()
-        if device:
-            argv += ["--device", device]
-        catalog = self._voice_catalog()
-        if catalog:
-            argv += ["--voice-catalog", catalog]
+            kwargs["cfg_coef"] = cfg
         if delta is not None:
-            argv += ["--condition", f"duration_delta={delta}"]
-        argv.append(text)
-        return argv
+            ctor["conditions"] = {"duration_delta": delta}
+        return ctor, kwargs
+
+    def _tts(self, ctor: dict[str, Any]):
+        """Cached ptts.TTS keyed by constructor kwargs (model load is the slow part)."""
+        key = tuple(sorted((k, str(v)) for k, v in ctor.items() if k != "conditions"))
+        if getattr(self, "_tts_cache_key", None) == key and getattr(self, "_tts_obj", None) is not None:
+            return self._tts_obj
+        import ptts
+        conditions = ctor.pop("conditions", None)
+        model = ctor.pop("model")
+        tts = ptts.TTS(model, **ctor)
+        if conditions:
+            tts.set_conditions(conditions)
+        self._tts_cache_key, self._tts_obj = key, tts
+        return tts
 
     def synthesize(self, text: str, output_path: str, *, voice: Optional[str] = None,
                    model: Optional[str] = None, speed: Optional[float] = None,
                    format: str = "mp3", **extra: Any) -> str:
-        """One ptts subprocess writing a WAV (ptts renders WAV only; per the provider contract
-        the returned path carries the real extension and Hermes converts for MP3/Opus)."""
+        """One ``synth()`` call writing a 24 kHz mono int16 WAV (per the provider
+        contract the returned path carries the real extension; Hermes converts)."""
         if not self.is_available():
-            raise PhononError("ptts not found on PATH — install with `brew install gradium-ai/tap/ptts`")
+            raise PhononError("ptts Python API not installed — `pip install ptts`")
         if len(text) > MAX_TEXT_HINT:
             logger.debug("phonon-tts: %d chars in one render (Hermes normally pre-chunks TTS text)", len(text))
         path = Path(output_path)
         if path.suffix.lower() != ".wav":
             path = path.with_suffix(".wav")
-        chosen_model = self._model(model)
         chosen_voice, is_blend = self._resolve_voice(voice)
-        part = Path(str(path) + ".part")
-        argv = self.build_argv(text, str(part), voice=chosen_voice, model=chosen_model,
-                               speed=speed, precomputed=is_blend)
+        ctor, kwargs = self.synth_kwargs(voice=chosen_voice, model=model, speed=speed,
+                                         precomputed=is_blend)
         try:
-            proc = subprocess.run(argv, capture_output=True, text=True, timeout=SYNTH_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            part.unlink(missing_ok=True)
-            raise PhononError(f"ptts timed out after {int(SYNTH_TIMEOUT)}s") from None
-        except OSError as exc:
-            raise PhononError(f"could not run ptts: {exc}") from None
-        if proc.returncode != 0:
-            part.unlink(missing_ok=True)
-            raise map_ptts_error(proc.stderr or proc.stdout or "", model=chosen_model,
-                                 voice=chosen_voice, rc=proc.returncode)
-        if not part.is_file() or part.stat().st_size <= 44:  # header-only WAV = silent failure
-            part.unlink(missing_ok=True)
+            tts = self._tts(ctor)
+            if is_blend:
+                tts.add_voice("blend", chosen_voice)
+                kwargs["voice"] = "blend"
+            wave_f32 = tts.synth(text, **kwargs)
+        except Exception as exc:
+            raise PhononError(f"ptts synth failed: {exc}") from None
+        import numpy as np
+        pcm = np.clip(wave_f32, -1.0, 1.0)
+        pcm = (pcm * 32767).astype("<i2")
+        with wave.open(str(path), "wb") as wf:
+            wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(24000)
+            wf.writeframes(pcm.tobytes())
+        if path.stat().st_size <= 44:
             raise PhononError("ptts produced no audio")
-        part.replace(path)
         return str(path)
 
     def warm(self) -> None:
