@@ -617,9 +617,69 @@ def test_engine_eviction_under_render_lock_via_synth(monkeypatch):
     for model in ("a", "b", "c"):
         kind, body = w.handle("synth", {"text": "Hi", "ctor": {"model": model}, "kwargs": {}, "voice": "default"})
         assert kind == "wav" and len(body) > 44
-    assert len(w.engines) == 2 and ("close", "a") in built  # eviction ran inside handle's lock
-    assert w.lock.acquire(blocking=False)  # lock released after renders
-    w.lock.release()
+    assert len(w.engines) == 2 and ("close", "a") in built  # eviction ran inside handle's per-engine lock
+    for lock in w._locks.values():  # every per-engine lock released after renders
+        assert lock.acquire(blocking=False)
+        lock.release()
+
+def _concurrent_ptts(monkeypatch, barrier, overlap):
+    import sys, types, threading
+    class FakeTTS:
+        def __init__(self, model, **kw): self.model = model
+        def set_conditions(self, c): pass
+        def synth(self, text, **kw):
+            import numpy as np
+            if barrier is not None:
+                barrier.wait(timeout=5)  # both engines must be inside synth together
+                overlap.append(self.model)
+            return np.zeros(10, dtype=np.float32)
+        def close(self): pass
+    m = types.ModuleType("ptts"); m.TTS = FakeTTS; m.set_num_threads = lambda n: None
+    monkeypatch.setitem(sys.modules, "ptts", m)
+
+def test_different_ctors_render_concurrently(monkeypatch):
+    import threading
+    import phonon_server
+    barrier, overlap = threading.Barrier(2), []
+    _concurrent_ptts(monkeypatch, barrier, overlap)
+    monkeypatch.setattr(phonon_server, "_resolve", lambda voice, cat, cwd=None: (voice, False, None))
+    w = phonon_server.Worker(max_engines=4)
+    results, errors = [], []
+    def run(model):
+        try:
+            results.append(w.handle("synth", {"text": "Hi", "ctor": {"model": model}, "kwargs": {}, "voice": "default"}))
+        except Exception as exc:
+            errors.append(exc)
+    ts = [threading.Thread(target=run, args=(m,)) for m in ("a", "b")]
+    [t.start() for t in ts]; [t.join(timeout=10) for t in ts]
+    assert not errors and all(kind == "wav" for kind, _ in results)
+    assert sorted(overlap) == ["a", "b"]  # barrier only passes if both synth overlapped
+    assert w._lock_for(w._key({"model": "a"})) is not w._lock_for(w._key({"model": "b"}))
+
+def test_same_ctor_serializes(monkeypatch):
+    import threading
+    import phonon_server
+    state, events = {"inside": 0, "max": 0}, []
+    class FakeTTS:
+        def __init__(self, model, **kw): pass
+        def set_conditions(self, c): events.append(("cond", c))
+        def synth(self, text, **kw):
+            import numpy as np, time
+            state["inside"] += 1; state["max"] = max(state["max"], state["inside"])
+            time.sleep(0.05); state["inside"] -= 1
+            return np.zeros(10, dtype=np.float32)
+        def close(self): pass
+    import sys, types
+    m = types.ModuleType("ptts"); m.TTS = FakeTTS; m.set_num_threads = lambda n: None
+    monkeypatch.setitem(sys.modules, "ptts", m)
+    monkeypatch.setattr(phonon_server, "_resolve", lambda voice, cat, cwd=None: (voice, False, None))
+    w = phonon_server.Worker()
+    def run(cond):
+        w.handle("synth", {"text": "Hi", "ctor": {"model": "a", "conditions": cond}, "kwargs": {}, "voice": "default"})
+    ts = [threading.Thread(target=run, args=({"n": i},)) for i in range(4)]
+    [t.start() for t in ts]; [t.join(timeout=10) for t in ts]
+    assert state["max"] == 1  # never two same-engine renders at once
+    assert len(w._locks) == 1  # conditions excluded from the lock key
 
 def test_weighted_single_voice_normalized_in_synth(monkeypatch, tmp_path):
     import sys, types, numpy as np
