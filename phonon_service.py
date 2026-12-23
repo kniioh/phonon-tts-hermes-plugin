@@ -22,7 +22,7 @@ from typing import Callable, Optional
 from xml.sax.saxutils import escape
 
 PLUGIN_ROOT = Path(__file__).resolve().parent
-SERVER_SOURCES = (PLUGIN_ROOT / "phonon_server.py", PLUGIN_ROOT / "blend.py", PLUGIN_ROOT / "phonon_provider.py")
+SERVER_SOURCES = (PLUGIN_ROOT / "phonon_server.py", PLUGIN_ROOT / "blend.py")
 REQUIREMENTS = PLUGIN_ROOT / "requirements.txt"
 
 PYTHON_VERSION = "3.12"
@@ -51,8 +51,9 @@ LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def parse_port(value: object) -> int:
-    """The configured port, or DEFAULT_PORT when it is missing or not a usable TCP port.
-    Shared by the provider and the installer so both always agree."""
+    """The configured port, or DEFAULT_PORT when it is missing or not a usable
+    TCP port. Kept local: the provider imports the Hermes ``agent`` package,
+    which the installer (and the daemon venv) must not depend on."""
     try:
         port = int(value)  # type: ignore[arg-type]
     except (TypeError, ValueError):

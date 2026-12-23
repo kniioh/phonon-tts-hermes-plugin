@@ -23,7 +23,6 @@ import os
 import sys
 import threading
 import wave
-from phonon_provider import parse_voice_string
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -41,8 +40,19 @@ class PhononError(RuntimeError):
     """Daemon-side error; the provider maps it onto its own PhononError."""
 
 
-# parse_voice_string lives in phonon_provider.py (single definition,
-# imported at module top so client and daemon parse identically).
+# Kept local: the daemon venv has no Hermes `agent` package, so the
+# provider's copy cannot be imported here. Identical semantics.
+def parse_voice_string(value):
+    entries = []
+    for part in value.split("+"):
+        part = part.strip()
+        if not part:
+            continue
+        name, _, weight = part.partition(":")
+        entries.append({"voice": name.strip(), "weight": float(weight) if weight.strip() else 1.0})
+    if not entries:
+        raise PhononError(f"empty voice string {value!r}")
+    return entries
 
 
 def _abs(v, cwd=None):
