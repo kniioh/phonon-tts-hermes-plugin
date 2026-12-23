@@ -5,6 +5,24 @@ Hermes TTS plugin for [Phonon](https://huggingface.co/gradium) via the
 165 catalog voices, 15 languages, rewrites that read numbers, times,
 dates and phone numbers aloud, per-profile model/voice/seed settings.
 
+## Default voice comparison
+
+Same sentence through three defaults, measured on this machine
+(macOS arm64, Python 3.14):
+
+> "Default voice comparison: 3:30 pm, call 0800 555 1234, five dollars."
+
+| Provider | Default | Render | Local? | Notes |
+|---|---|---|---|---|
+| Edge (Hermes-native) | `en-US-AriaNeural`, MP3 | 54 KB | No — Microsoft cloud | The default provider name, but `edge-tts` is an optional extra, not in a base install. |
+| Kokoro | `af_heart`, 24 kHz WAV | 8.2 s, 394 KB | Yes | No rewrites: "3:30 pm" and "0800 555 1234" are read as written. |
+| Phonon (this plugin) | `31m-en` / `default`, 24 kHz WAV, rewrites `all` | 9.3 s, 445 KB | Yes | Rewrites read the time and phone number aloud. |
+
+Phonon is the only one of the three that is both local and rewrites
+numbers/times/phones. Edge is the fastest to set up (one optional
+extra), but it is a cloud call; Kokoro is local but speaks the text
+verbatim.
+
 ## Install
 
 Each profile needs its own install: the sidecar venv lives at
@@ -132,24 +150,6 @@ The upstream SDK grace period is a catalog CI policy (warn, then
 reject), not an installed-runtime guarantee. Recheck the released
 SDK at submission time; migrate in its own card only if `hermes_sdk`
 imports and the validator supports it.
-
-## Default voice comparison
-
-Same sentence through three defaults, measured on this machine
-(macOS arm64, Python 3.14):
-
-> "Default voice comparison: 3:30 pm, call 0800 555 1234, five dollars."
-
-| Provider | Default | Render | Local? | Notes |
-|---|---|---|---|---|
-| Edge (Hermes-native) | `en-US-AriaNeural`, MP3 | 54 KB | No — Microsoft cloud | The default provider name, but `edge-tts` is an optional extra, not in a base install. |
-| Kokoro | `af_heart`, 24 kHz WAV | 8.2 s, 394 KB | Yes | No rewrites: "3:30 pm" and "0800 555 1234" are read as written. |
-| Phonon (this plugin) | `31m-en` / `default`, 24 kHz WAV, rewrites `all` | 9.3 s, 445 KB | Yes | Rewrites read the time and phone number aloud. |
-
-Phonon is the only one of the three that is both local and rewrites
-numbers/times/phones. Edge is the fastest to set up (one optional
-extra), but it is a cloud call; Kokoro is local but speaks the text
-verbatim.
 
 ## Voices
 
