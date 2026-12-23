@@ -115,7 +115,7 @@ Blends weighted-average the `speaker_wavs` `[1, 512, 125]` F32 tensors from the
 `phonon-voices` catalog cache (entries resolve by catalog **name or voice_id**, or a
 `.safetensors` path), write a cached `.safetensors` under
 `~/.cache/hermes/phonon-blends/` keyed by a hash of voices+weights, and register
-it with `TTS.add_voice("blend", path)`. CFG caveat: a blend is a precomputed
+it with `TTS.add_voice("blend-<hash>", path)` (the stem of the cached file, unique per blend). CFG caveat: a blend is a precomputed
 embedding, so `cfg_coef` ≠ 1.0 is dropped for blends (same as catalog voices).
 
 ## Engine notes (ptts 0.10.0)
@@ -136,6 +136,6 @@ Unit tests mock `ptts.TTS` (no live model, no network):
 cd ~/.hermes/plugins/phonon-tts && uv run --with pytest --with numpy --with ptts --with safetensors python -m pytest tests/
 ```
 
-22 tests: settings resolution/precedence, rewrites forwarding, voice resolution, model aliases,
+Tests: settings resolution/precedence, rewrites forwarding, voice resolution, model aliases,
 speed→duration mapping, gated-error mapping, catalog parsing, synthesize temp-file handling,
 engine-cache condition reset, catalog-root resolution.

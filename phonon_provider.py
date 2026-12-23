@@ -112,42 +112,6 @@ def duration_delta(speed: Optional[float]) -> Optional[float]:
     return round(max(DELTA_MIN, min(DELTA_MAX, delta)), 3)
 
 
-def parse_voice_catalog(stdout: str) -> list[dict[str, Any]]:
-    """Parse ``ptts --list-voices`` output: ``name<TAB>lang<TAB>voice_id<TAB>description`` per
-    line (INFO logs go to stderr; any line with fewer than 3 tab fields is skipped)."""
-    entries: list[dict[str, Any]] = []
-    for line in stdout.splitlines():
-        fields = line.split("\t")
-        if len(fields) < 3:
-            continue
-        name, lang, voice_id = (f.strip() for f in fields[:3])
-        if not name or not voice_id:
-            continue
-        entry: dict[str, Any] = {"id": name, "display": name, "language": lang, "voice_id": voice_id}
-        if len(fields) > 3 and fields[3].strip():
-            entry["description"] = fields[3].strip()
-        entries.append(entry)
-    return entries
-
-
-def map_ptts_error(stderr: str, *, model: str, voice: str, rc: int) -> PhononError:
-    """Turn a failed ptts run into an actionable PhononError (gated repo, unknown voice, other)."""
-    lines = [ln.strip() for ln in (stderr or "").splitlines() if ln.strip()]
-    tail = next((ln for ln in reversed(lines) if ln.lower().startswith("error")),
-                lines[-1] if lines else f"(no output, exit {rc})")
-    if "GatedRepo" in stderr or "not in the authorized list" in stderr:
-        repo = model[len("hf://"):] if model.startswith("hf://") else model
-        return PhononError(f"Phonon model {model} is gated on Hugging Face: accept its terms at "
-                           f"https://huggingface.co/{repo.split('@')[0]} with the signed-in account "
-                           "(`hf auth whoami`), run `hf auth login` (or set HF_TOKEN), then retry. "
-                           f"ptts said: {tail}")
-    if "no voice" in tail.lower():
-        return PhononError(f"ptts does not know voice {voice!r} (the model's own voices plus the "
-                           "voice catalog are accepted; `ptts --list-voices` lists the catalog). "
-                           f"ptts said: {tail}")
-    return PhononError(f"ptts failed (exit {rc}): {tail}")
-
-
 def parse_voice_string(value: str) -> list[dict[str, object]]:
     """``"Brooklyn"`` -> single; ``"Brooklyn:0.7+Zoey:0.3"`` -> weighted blend;
     bare names default to weight 1.0 (``"Brooklyn+Zoey"`` = 50/50)."""
@@ -183,6 +147,7 @@ class PhononTTSProvider(TTSProvider):
         self._voice_cache_key: Optional[str] = None
         self._lock = threading.RLock()
         self._warming = False
+        self._warm_lock = threading.Lock()
 
     # ---- identity ---------------------------------------------------------------------------
     @property
@@ -313,7 +278,7 @@ class PhononTTSProvider(TTSProvider):
         entries: list[dict[str, Any]] = []
         try:
             import ptts
-            kwargs = {"catalog": key} if key else {}
+            kwargs = {"catalog": key or ptts.DEFAULT_VOICE_CATALOG}
             try:
                 raw = ptts.catalog_voices(**kwargs)
             except TypeError:
@@ -408,7 +373,7 @@ class PhononTTSProvider(TTSProvider):
             with self._lock:
                 tts = self._tts(ctor)
                 if is_blend:
-                    name = Path(chosen_voice).stem
+                    name = Path(chosen_voice).stem  # blend-<hash> (unique per cache key)
                     tts.add_voice(name, chosen_voice)
                     kwargs["voice"] = name
                 wave_f32 = tts.synth(text, **kwargs)
@@ -436,9 +401,10 @@ class PhononTTSProvider(TTSProvider):
         if not self.is_available():
             return
 
-        if self._warming:
-            return
-        self._warming = True
+        with self._warm_lock:
+            if self._warming:
+                return
+            self._warming = True
 
         def _prime() -> None:
             try:
@@ -447,6 +413,8 @@ class PhononTTSProvider(TTSProvider):
             except Exception as exc:  # warm is best-effort by contract
                 logger.debug("phonon-tts: warm render failed: %s", exc)
             finally:
-                self._warming = False
+                with self._warm_lock:
+                    self._warming = False
+        self._warm_lock = threading.Lock()
 
         threading.Thread(target=_prime, name="phonon-warm", daemon=True).start()

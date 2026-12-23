@@ -1,3 +1,4 @@
 ptts==0.10.0
 numpy
 safetensors
+huggingface_hub

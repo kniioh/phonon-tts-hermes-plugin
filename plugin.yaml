@@ -2,7 +2,7 @@ name: phonon-tts
 version: 0.2.0
 manifest_version: 2
 api_version: 1
-description: "Local Phonon text-to-speech through the ptts Python API: tts.provider phonon, 165 catalog voices across 15 languages, word rewrites that read numbers, times, dates and phone numbers aloud, per-profile model/voice/seed settings, nothing leaves the machine."
+description: "Local Phonon text-to-speech through the ptts Python API: tts.provider phonon, 165 catalog voices across 15 languages, word rewrites that read numbers, times, dates and phone numbers aloud, per-profile model/voice/seed settings."
 author: "Kari"
 license: MIT
 tags: [tts, voice, local, phonon, ptts]

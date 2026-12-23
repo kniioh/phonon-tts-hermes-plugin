@@ -191,6 +191,7 @@ def test_list_voices_uses_catalog_voices(monkeypatch):
     import sys
     import types
     fake = types.ModuleType("ptts")
+    fake.DEFAULT_VOICE_CATALOG = "hf://gradium/phonon-voices@abc"
     fake.catalog_voices = lambda **kw: [{"name": "Zoey", "voice_id": "NbpkqMVS3CJeq2j8",
                                          "language": "en", "description": "x"}]
     monkeypatch.setitem(sys.modules, "ptts", fake)
@@ -249,8 +250,12 @@ class _GatedTTS:
 
 
 def test_catalog_roots_for_local_and_hf(monkeypatch, tmp_path):
+    import phonon_tts.blend as blend
     from phonon_tts.blend import catalog_roots_for
-    assert catalog_roots_for("") is None
+    sentinel = tmp_path / "default"
+    monkeypatch.setattr(blend, "default_catalog_roots", lambda: [sentinel])
+    assert catalog_roots_for("") == [sentinel]
+    assert catalog_roots_for(None) == [sentinel]
     (tmp_path / "voices.jsonl").write_text("{}\n")
     assert catalog_roots_for(str(tmp_path)) == [tmp_path]
     assert catalog_roots_for(str(tmp_path / "missing")) == []
@@ -262,3 +267,89 @@ def test_parse_voice_string():
         {"voice": "Brooklyn", "weight": 0.7}, {"voice": "Zoey", "weight": 0.3}]
     assert pp.parse_voice_string("Brooklyn+Zoey") == [
         {"voice": "Brooklyn", "weight": 1.0}, {"voice": "Zoey", "weight": 1.0}]
+
+
+# ---- cold catalogs (mocked HF) ------------------------------------------------------------------
+
+def _mock_hf(monkeypatch, tmp_path):
+    """Fake hf_hub_download/HfApi: voices.jsonl in a fake snapshot, embeddings on demand."""
+    import phonon_tts.blend as blend
+    snap = tmp_path / "snap-abc"
+    (snap / "voices").mkdir(parents=True)
+    (snap / "voices.jsonl").write_text(
+        '{"name": "Zoey", "voice_id": "Nbpk", "filename": "voices/Nbpk.safetensors"}\n')
+    def fake_download(repo_id, filename, revision):
+        assert revision == "48cc4f312168a83651a71485b58640f09ad4bc36"
+        return snap / filename
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", fake_download)
+    class Ref:  # branch main -> pinned sha
+        def __init__(self, name): self.name, self.commit_id = name, "48cc4f312168a83651a71485b58640f09ad4bc36"
+    class Refs:
+        branches, tags = [Ref("main")], []
+    monkeypatch.setattr("huggingface_hub.HfApi.list_repo_refs", lambda self, repo: Refs())
+    import ptts as _ptts
+    monkeypatch.setattr(_ptts, "DEFAULT_VOICE_CATALOG",
+                        "hf://gradium/phonon-voices@48cc4f312168a83651a71485b58640f09ad4bc36")
+    return blend, snap
+
+
+def test_cold_default_catalog_uses_ptts_pinned_rev(monkeypatch, tmp_path):
+    blend, snap = _mock_hf(monkeypatch, tmp_path)
+    assert blend.catalog_roots_for(None) == [snap]
+    assert blend.default_catalog_roots() == [snap]
+
+
+def test_cold_custom_hf_resolves_branch_to_rev_and_downloads_missing(monkeypatch, tmp_path):
+    import numpy as np
+    from safetensors.numpy import save_file
+    blend, snap = _mock_hf(monkeypatch, tmp_path)
+    assert blend.catalog_roots_for("hf://gradium/phonon-voices@main") == [snap]
+    # embedding file absent in snapshot -> hf_hub_download returns it
+    save_file({"speaker_wavs": np.zeros((1, 512, 125), dtype=np.float32)},
+              str(snap / "voices" / "Nbpk.safetensors"))
+    assert blend.resolve_voice("Zoey", voice_catalog="hf://gradium/phonon-voices@main") == snap / "voices" / "Nbpk.safetensors"
+
+
+def test_local_jsonl_file_and_dir_confined(monkeypatch, tmp_path):
+    import numpy as np
+    from safetensors.numpy import save_file
+    from phonon_tts.blend import resolve_voice, catalog_roots_for
+    d = tmp_path / "cat"; (d / "voices").mkdir(parents=True)
+    save_file({"speaker_wavs": np.zeros((1, 512, 125), dtype=np.float32)}, str(d / "voices" / "x.safetensors"))
+    (d / "voices.jsonl").write_text(
+        '{"name": "X", "voice_id": "x1", "filename": "voices/x.safetensors"}\n'
+        '{"name": "Evil", "voice_id": "e1", "filename": "../escape.safetensors"}\n')
+    assert resolve_voice("X", catalog_roots=[d]) == d / "voices" / "x.safetensors"
+    with pytest.raises(Exception):
+        resolve_voice("Evil", catalog_roots=[d])
+    assert catalog_roots_for(str(d)) == [d]
+    assert catalog_roots_for(str(d / "voices.jsonl")) == [d / "voices.jsonl"]
+    assert resolve_voice("X", catalog_roots=[d / "voices.jsonl"]) == d / "voices" / "x.safetensors"
+
+
+def test_blend_content_hash_key_and_atomic_publish(monkeypatch, tmp_path):
+    import numpy as np
+    from safetensors.numpy import load_file, save_file
+    from phonon_tts.blend import blend_voices
+    a = tmp_path / "a.safetensors"
+    save_file({"speaker_wavs": np.full((1, 512, 125), 1.0, dtype=np.float32)}, str(a))
+    out1 = blend_voices([{"voice": str(a), "weight": 1.0}], cache_dir=tmp_path / "c")
+    save_file({"speaker_wavs": np.full((1, 512, 125), 2.0, dtype=np.float32)}, str(a))
+    out2 = blend_voices([{"voice": str(a), "weight": 1.0}], cache_dir=tmp_path / "c")
+    assert out1 != out2  # content changed -> different key
+    assert not list((tmp_path / "c").glob("*.tmp"))
+
+
+def test_warm_overlap_single_thread(monkeypatch, tmp_path):
+    import threading, time
+    prov = make_provider()
+    entered = threading.Event()
+    def fake_synth(text, path, **kw):
+        entered.set(); time.sleep(0.05); return path
+    monkeypatch.setattr(prov, "synthesize", fake_synth)
+    monkeypatch.setattr(prov, "is_available", lambda: True)
+    prov.warm(); assert entered.wait(2)
+    assert prov._warming is True
+    prov.warm()  # second call while warming: no second thread
+    time.sleep(0.15)
+    assert prov._warming is False
