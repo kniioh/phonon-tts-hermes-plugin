@@ -301,7 +301,7 @@ precomputed embedding, so `cfg_coef` ≠ 1.0 is dropped for blends
 Unit tests mock the daemon (no live model, no network):
 
 ```bash
-cd ~/.hermes/plugins/phonon-tts && uv run --with-requirements requirements.txt --with pytest python -m pytest tests/
+cd ~/.hermes/plugins/phonon-tts && uv run --with-requirements requirements.txt --with pytest --with pydantic python -m pytest tests/
 ```
 
 Tests: settings resolution/precedence, rewrites forwarding, voice
