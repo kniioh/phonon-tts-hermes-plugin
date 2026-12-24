@@ -10,7 +10,7 @@ tier: community
 category: voice
 requires_hermes: ">=0.22.2"
 docs_url: https://github.com/kniioh/phonon-tts-hermes-plugin#readme
-version: "0.3.0"
+version: "0.3.1"
 readme: true
 platforms: [macos, linux]
 known_issues:

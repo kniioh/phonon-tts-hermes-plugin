@@ -21,8 +21,16 @@ def _snap(path, accessed_days, size=100):
                                  size_on_disk=size)
 
 
-def _info(*snaps):
-    return types.SimpleNamespace(repos=[types.SimpleNamespace(snapshots=list(snaps))])
+def _info(*snaps, repo_id="gradium/phonon-31m-en"):
+    return types.SimpleNamespace(repos=[types.SimpleNamespace(repo_id=repo_id, snapshots=list(snaps))])
+
+
+def _multi_info(*repos):
+    return types.SimpleNamespace(repos=list(repos))
+
+
+def _repo(repo_id, *snaps):
+    return types.SimpleNamespace(repo_id=repo_id, snapshots=list(snaps))
 
 
 def test_blend_prunes_only_stale_blend_files(tmp_path):
@@ -55,9 +63,23 @@ def test_hf_never_deletes_outside_root(tmp_path):
 
 def test_hf_dict_scan_result_supported(tmp_path):
     stale = tmp_path / "snap-d"; stale.mkdir()
-    info = {"repos": [{"snapshots": [{"snapshot_path": str(stale), "last_accessed_time": NOW - 40 * DAY, "size_on_disk": 7}]}]}
+    info = {"repos": [{"repo_id": "gradium/phonon-voices", "snapshots": [{"snapshot_path": str(stale), "last_accessed_time": NOW - 40 * DAY, "size_on_disk": 7}]}]}
     r = cp.prune_hf_cache(info, tmp_path, 30, now=NOW)
     assert not stale.exists() and r.bytes_freed == 7
+
+
+def test_hf_only_phonon_owned_repos_pruned(tmp_path):
+    unrelated = tmp_path / "snap-whisper"; unrelated.mkdir()
+    phonon = tmp_path / "snap-phonon"; phonon.mkdir()
+    non_phonon_gradium = tmp_path / "snap-other"; non_phonon_gradium.mkdir()
+    info = _multi_info(
+        _repo("openai/whisper-large-v3", _snap(unrelated, 40, 999)),
+        _repo("gradium/phonon-40m-en", _snap(phonon, 40, 42)),
+        _repo("gradium/other-model", _snap(non_phonon_gradium, 40, 999)),
+    )
+    r = cp.prune_hf_cache(info, tmp_path, 30, now=NOW)
+    assert unrelated.exists() and non_phonon_gradium.exists() and not phonon.exists()
+    assert r.removed == [(str(phonon), 42)]
 
 
 def test_disabled_prune_does_nothing(tmp_path):
