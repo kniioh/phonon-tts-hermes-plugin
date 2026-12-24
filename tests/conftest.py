@@ -62,7 +62,27 @@ def _ensure_tts_provider_base() -> None:
             return deco
 
     sdk_pkg.Plugin = _PluginStub
-    sdk_pkg.CliArgument = object
+
+    from dataclasses import dataclass as _dataclass
+
+    @_dataclass(frozen=True, slots=True)
+    class CliArgument:  # mirrors hermes_sdk.commands.CliArgument(name, **kwargs)
+        name: str = ""
+        flag: bool = False
+        help: str = ""
+
+    sdk_pkg.CliArgument = CliArgument
+
+    @_dataclass(frozen=True, slots=True)
+    class CliResult:  # mirrors hermes_sdk.commands.CliResult(text, status)
+        text: str = ""
+        status: int = 0
+
+        def __post_init__(self) -> None:
+            if type(self.status) is not int or not 0 <= self.status <= 255:
+                raise ValueError("CLI status must be between 0 and 255")
+
+    sdk_pkg.CliResult = CliResult
     sdk_providers = types.ModuleType("hermes_sdk.providers")
     sdk_providers.TTSProvider = TTSProvider
     sdk_pkg.providers = sdk_providers
