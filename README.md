@@ -147,21 +147,18 @@ proof is `hermes phonon install` followed by `hermes phonon status`.
 - Blend caches and voice-catalog caches are per-lease; `release()`
   clears the in-memory caches. The daemon Python is the service venv
   (`~/Library/Application Support/hermes-phonon-tts/.venv`, macOS).
-- Limitations: tested on macOS arm64 (Python 3.12, Hermes v1.0.8);
-  Linux untested in this build. `speed` is a soft, saturating
+- Limitations: validated on macOS arm64 (Python 3.12, Hermes v1.1.0);
+  Linux path untested in this build (service layout is code-only). `speed` is a soft, saturating
   conditioner, not a clock. Streaming is opted in (one HTTP request
   per sentence, raw PCM).
 
-## SDK / legacy registration
+## SDK registration
 
-The plugin still uses the legacy `register(ctx)` entry point and
-`requires_hermes: >=0.22.2`. The installed Hermes release has no
-importable `hermes_sdk` and no `hermes plugins manifest` /
-`validate --require-sdk`, so an SDK migration is not possible yet.
-The upstream SDK grace period is a catalog CI policy (warn, then
-reject), not an installed-runtime guarantee. Recheck the released
-SDK at submission time; migrate in its own card only if `hermes_sdk`
-imports and the validator supports it.
+The plugin declares `plugin = Plugin()` with `plugin.speech` and
+`plugin.cli_command` entries (`hermes_sdk`), and `requires_hermes:
+>=1.1.0`. `hermes plugins manifest` and
+`hermes plugins validate --install-deps --require-sdk` pass on
+Hermes v1.1.0.
 
 ## Voices
 
