@@ -100,7 +100,7 @@ config_schema:
     type: bool
     default: false
     label: Prune stale caches on install/restart
-    description: "Opt in to a deterministic prune on `hermes phonon install` / `restart` (before the daemon starts): blend-*.safetensors older than prune_caches_max_age_days and HF hub snapshots not accessed within that age. Never touches the venv or a healthy daemon's loaded weights. Reports paths + bytes freed. Default off."
+    description: "Opt in to a deterministic prune on `hermes phonon install` / `restart` (before the daemon starts): blend-*.safetensors older than prune_caches_max_age_days and HF hub snapshots of Phonon-owned repos only (gradium/phonon-*) not accessed within that age — unrelated repos in the shared HF cache are never pruned. Reported bytes may overstate freed space when blobs are shared with retained snapshots. Never touches the venv or a healthy daemon's loaded weights. Reports paths + bytes freed. Default off."
   prune_caches_max_age_days:
     type: int
     default: 30

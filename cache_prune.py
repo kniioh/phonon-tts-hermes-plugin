@@ -6,10 +6,13 @@ Runs only when ``prune_caches`` is true (default off). Two targets:
   files older than ``prune_caches_max_age_days`` by mtime. Stale blends
   recompute on next use.
 - HF hub cache: via ``huggingface_hub.scan_cache_dir`` — snapshot folders
-  not accessed within the max age. Only pruned when the daemon is not
-  healthy (install/restart prune before start), so the loaded engine's
-  weights are never touched. The venv and the cache root itself are
-  never deleted.
+  of Phonon-owned repos only (``gradium/phonon-*``) not accessed within
+  the max age. Unrelated repos in the shared hub cache are always
+  retained. Only pruned when the daemon is not healthy (install/restart
+  prune before start), so the loaded engine's weights are never touched.
+  The venv and the cache root itself are never deleted. Reported
+  ``size_on_disk`` may overstate bytes actually freed when blobs are
+  shared with retained snapshots.
 
 Deletion is per-file / per-snapshot-folder only, validated to stay under
 the cache root. Every removal is reported with path + bytes freed.
@@ -79,13 +82,30 @@ def _snapshot_path(snapshot) -> Optional[Path]:
     return None
 
 
+def _is_phonon_owned_repo(repo_id) -> bool:
+    return isinstance(repo_id, str) and repo_id.startswith("gradium/phonon-")
+
+
+def _repo_entries(info):
+    """Yield (repo_id, repo) pairs, handling dict- or list-shaped scans."""
+    repos = _get(info, "repos", []) or []
+    if isinstance(repos, dict):
+        for repo_id, repo in repos.items():
+            yield repo_id, repo
+        return
+    for repo in repos:
+        yield _get(repo, "repo_id") or _get(repo, "id"), repo
+
+
 def prune_hf_cache(info, hub_cache_root: Path, max_age_days: int, now: Optional[float] = None,
                    remover: Callable[[Path], None] = shutil.rmtree) -> PruneReport:
-    """Prune stale snapshots from a ``scan_cache_dir`` result (duck-typed)."""
+    """Prune stale snapshots of Phonon-owned repos from a ``scan_cache_dir`` result."""
     report = PruneReport()
     root = hub_cache_root.resolve()
     cutoff = _age_cutoff(max_age_days, time.time() if now is None else now)
-    for repo in _get(info, "repos", []) or []:
+    for repo_id, repo in _repo_entries(info):
+        if not _is_phonon_owned_repo(repo_id):
+            continue  # shared hub cache: never prune unrelated repos
         for snapshot in _get(repo, "snapshots", []) or []:
             accessed = _get(snapshot, "last_accessed_time")
             if accessed is None or accessed >= cutoff:
