@@ -69,13 +69,17 @@ def _age_cutoff(max_age_days: int, now: float) -> float:
     return now - max_age_days * 86400
 
 
+def _cutoff(max_age_days: int, now: Optional[float]) -> float:
+    return _age_cutoff(max_age_days, time.time() if now is None else now)
+
+
 def prune_blend_cache(cache_dir: Path, max_age_days: int, now: Optional[float] = None) -> PruneReport:
     report = PruneReport()
     if not cache_dir.is_dir():
         report.skipped = f"blend cache missing: {cache_dir}"
         return report
     root = cache_dir.resolve()
-    cutoff = _age_cutoff(max_age_days, time.time() if now is None else now)
+    cutoff = _cutoff(max_age_days, now)
     for path in sorted(cache_dir.glob("blend-*.safetensors")):
         if not path.is_file():
             continue
@@ -109,7 +113,7 @@ def prune_hub_cache(hub_root: Path, max_age_days: int, now: Optional[float] = No
         report.skipped = f"hub cache missing: {hub_root}"
         return report
     root = hub_root.resolve()
-    cutoff = _age_cutoff(max_age_days, time.time() if now is None else now)
+    cutoff = _cutoff(max_age_days, now)
     # One level only: matched repo dirs. Never descend into other repos.
     for repo_dir in sorted(hub_root.glob(PHONON_REPO_GLOB)):
         if not repo_dir.is_dir():
@@ -153,11 +157,8 @@ def prune_caches(*, enabled: bool, max_age_days: int = DEFAULT_MAX_AGE_DAYS,
         return report
     blend = prune_blend_cache(blend_cache_dir, max_age_days, now=now)
     report.removed.extend(blend.removed)
-    if blend.skipped:
-        report.skipped = blend.skipped
     hub = prune_hub_cache(hub_cache_root if hub_cache_root is not None else default_hub_root(),
                           max_age_days, now=now)
     report.hub_removed.extend(hub.hub_removed)
-    if not report.skipped and hub.skipped:
-        report.skipped = hub.skipped
+    report.skipped = blend.skipped or hub.skipped
     return report

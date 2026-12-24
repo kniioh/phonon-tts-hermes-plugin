@@ -6,9 +6,11 @@ cache on first use). Opt in per profile with ``tts.provider: phonon``.
 
 from __future__ import annotations
 
+import contextlib
+import io
 from types import SimpleNamespace
 
-from hermes_sdk import CliArgument, Plugin
+from hermes_sdk import CliArgument, CliResult, Plugin
 
 plugin = Plugin()
 
@@ -34,8 +36,6 @@ def _run_phonon(services, command, purge=False):
     from .phonon_cli import make_handler
 
     handler = make_handler(_setting_from(services))
-    import contextlib
-    import io
 
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
@@ -43,28 +43,23 @@ def _run_phonon(services, command, purge=False):
     return buf.getvalue() or None, code
 
 
+def _cli_result(text, code):
+    return CliResult(text, code) if code else (text or None)
+
+
 @plugin.cli_command("phonon install", description="Install/start the always-on phonon daemon used by tts.provider: phonon.")
 def phonon_install(ctx, args):
-    from hermes_sdk import CliResult
-
-    text, code = _run_phonon(ctx.services, "install")
-    return CliResult(text, code) if code else (text or None)
+    return _cli_result(*_run_phonon(ctx.services, "install"))
 
 
 @plugin.cli_command("phonon status", description="Show the phonon daemon service and health.")
 def phonon_status(ctx, args):
-    from hermes_sdk import CliResult
-
-    text, code = _run_phonon(ctx.services, "status")
-    return CliResult(text, code) if code else (text or None)
+    return _cli_result(*_run_phonon(ctx.services, "status"))
 
 
 @plugin.cli_command("phonon restart", description="Restart the phonon daemon.")
 def phonon_restart(ctx, args):
-    from hermes_sdk import CliResult
-
-    text, code = _run_phonon(ctx.services, "restart")
-    return CliResult(text, code) if code else (text or None)
+    return _cli_result(*_run_phonon(ctx.services, "restart"))
 
 
 @plugin.cli_command(
@@ -73,7 +68,4 @@ def phonon_restart(ctx, args):
     arguments=(CliArgument("--purge", flag=True, help="Also delete the environment and downloaded weights"),),
 )
 def phonon_uninstall(ctx, args):
-    from hermes_sdk import CliResult
-
-    text, code = _run_phonon(ctx.services, "uninstall", purge=bool(args.get("purge")))
-    return CliResult(text, code) if code else (text or None)
+    return _cli_result(*_run_phonon(ctx.services, "uninstall", purge=bool(args.get("purge"))))

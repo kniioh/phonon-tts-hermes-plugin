@@ -1,7 +1,7 @@
 """Test bootstrap for phonon-tts (mirrors the kokoro-tts plugin's pattern).
 
 The plugin uses relative imports because Hermes loads the plugin directory as a package.
-Tests load it the same way, under the package name ``phonon_tts``. ``agent.tts_provider``
+Tests load it the same way, under the package name ``phonon_tts``. ``hermes_sdk.providers``
 comes from a Hermes checkout when one is importable (``HERMES_AGENT_REPO``, default
 ``~/.hermes/hermes-agent``); otherwise a minimal stand-in with the same base-class contract
 is used. No live ptts runs and no network in unit tests.
@@ -29,14 +29,6 @@ def _ensure_tts_provider_base() -> None:
         return
     except Exception:
         pass
-    try:
-        import agent.tts_provider  # noqa: F401
-        return
-    except Exception:
-        for name in [m for m in sys.modules if m == "agent" or m.startswith("agent.")]:
-            del sys.modules[name]
-        for name in [m for m in sys.modules if m == "hermes_sdk" or m.startswith("hermes_sdk.")]:
-            del sys.modules[name]
     stub_pkg = types.ModuleType("agent")
     stub_pkg.__path__ = []
     stub = types.ModuleType("agent.tts_provider")
