@@ -1,24 +1,33 @@
 """Opt-in, deterministic cache prune for ``hermes phonon install|restart``.
 
-Runs only when ``prune_caches`` is true (default off). Two targets:
+Runs only when ``prune_caches`` is true (default off). Targets:
 
 - Blend cache (``~/.cache/hermes/phonon-blends/``): ``blend-*.safetensors``
   files older than ``prune_caches_max_age_days`` by mtime. Stale blends
   recompute on next use.
-- HF hub cache: via ``huggingface_hub.scan_cache_dir`` — snapshot folders
-  of Phonon-owned repos only (``gradium/phonon-*``) not accessed within
-  the max age. Unrelated repos in the shared hub cache are always
-  retained. Only pruned when the daemon is not healthy (install/restart
-  prune before start), so the loaded engine's weights are never touched.
-  The venv and the cache root itself are never deleted. Reported
-  ``size_on_disk`` may overstate bytes actually freed when blobs are
-  shared with retained snapshots.
+- HF hub cache, scoped to plugin-owned repos only: top-level dirs under
+  the hub root matching ``models--gradium--phonon-*``. Only non-current
+  snapshot dirs (not referenced by any ``refs/*`` file) older than the
+  max age by snapshot-dir mtime are removed. ``scan_cache_dir`` in
+  huggingface_hub 2.8.0 takes only a root and walks the whole shared
+  hub, so the walk here enumerates hub-root children only and descends
+  solely into matched Phonon repo dirs — unrelated repos are
+  structurally unreachable, not filtered after a full walk.
 
-Deletion is per-file / per-snapshot-folder only, validated to stay under
-the cache root. Every removal is reported with path + bytes freed.
+Prune only while the daemon is not healthy (install/restart prune
+before start), so the loaded engine's weights are never touched. The
+venv and the cache roots themselves are never deleted.
+
+Deletion is per-file / per-snapshot-dir only, validated to stay under
+the relevant root. Blend removals report path + bytes. Hub snapshot
+removals report the snapshot path and file/link count dropped: a
+snapshot entry is usually a hardlink to a blob, so blob bytes are
+freed only when the last link goes — hub removals do not claim bytes
+freed.
 """
 from __future__ import annotations
 
+import os
 import shutil
 import time
 from dataclasses import dataclass, field
@@ -27,12 +36,21 @@ from typing import Callable, Optional
 
 DEFAULT_MAX_AGE_DAYS = 30
 BLEND_CACHE_DIR = Path.home() / ".cache" / "hermes" / "phonon-blends"
+PHONON_REPO_GLOB = "models--gradium--phonon-*"
+
+
+def default_hub_root() -> Path:
+    hf_home = os.environ.get("HF_HOME")
+    if hf_home:
+        return Path(hf_home).expanduser() / "hub"
+    return Path.home() / ".cache" / "huggingface" / "hub"
 
 
 @dataclass
 class PruneReport:
-    removed: list = field(default_factory=list)  # list[tuple[str, int]] (path, bytes)
-    skipped: str = ""  # reason when nothing was pruned
+    removed: list = field(default_factory=list)  # blend: list[tuple[str, int]] (path, bytes)
+    hub_removed: list = field(default_factory=list)  # hub: list[tuple[str, int]] (snapshot path, links dropped)
+    skipped: str = ""
 
     @property
     def bytes_freed(self) -> int:
@@ -40,12 +58,19 @@ class PruneReport:
 
     def lines(self) -> list[str]:
         out = [f"prune: removed {p} ({b} bytes)" for p, b in self.removed]
-        out.append(f"prune: freed {self.bytes_freed} bytes ({len(self.removed)} entries)")
+        out += [f"prune: removed hub snapshot {p} ({n} links dropped; blob bytes freed only when last link goes)"
+                for p, n in self.hub_removed]
+        out.append(f"prune: freed {self.bytes_freed} bytes ({len(self.removed)} blend entries, "
+                   f"{len(self.hub_removed)} hub snapshots)")
         return out
 
 
 def _age_cutoff(max_age_days: int, now: float) -> float:
     return now - max_age_days * 86400
+
+
+def _cutoff(max_age_days: int, now: Optional[float]) -> float:
+    return _age_cutoff(max_age_days, time.time() if now is None else now)
 
 
 def prune_blend_cache(cache_dir: Path, max_age_days: int, now: Optional[float] = None) -> PruneReport:
@@ -54,7 +79,7 @@ def prune_blend_cache(cache_dir: Path, max_age_days: int, now: Optional[float] =
         report.skipped = f"blend cache missing: {cache_dir}"
         return report
     root = cache_dir.resolve()
-    cutoff = _age_cutoff(max_age_days, time.time() if now is None else now)
+    cutoff = _cutoff(max_age_days, now)
     for path in sorted(cache_dir.glob("blend-*.safetensors")):
         if not path.is_file():
             continue
@@ -68,76 +93,58 @@ def prune_blend_cache(cache_dir: Path, max_age_days: int, now: Optional[float] =
     return report
 
 
-def _get(obj, key, default=None):
-    if isinstance(obj, dict):
-        return obj.get(key, default)
-    return getattr(obj, key, default)
+def _current_revisions(repo_dir: Path) -> set[str]:
+    """Revision hashes referenced by refs/* (the real HF cache layout)."""
+    current: set[str] = set()
+    refs = repo_dir / "refs"
+    if refs.is_dir():
+        for ref in sorted(refs.iterdir()):
+            if ref.is_file():
+                try:
+                    current.add(ref.read_text().strip())
+                except OSError:
+                    pass
+    return current
 
 
-def _snapshot_path(snapshot) -> Optional[Path]:
-    for key in ("snapshot_path", "folder_path", "path"):
-        value = _get(snapshot, key)
-        if value:
-            return Path(value)
-    return None
-
-
-def _is_phonon_owned_repo(repo_id) -> bool:
-    return isinstance(repo_id, str) and repo_id.startswith("gradium/phonon-")
-
-
-def _repo_entries(info):
-    """Yield (repo_id, repo) pairs, handling dict- or list-shaped scans."""
-    repos = _get(info, "repos", []) or []
-    if isinstance(repos, dict):
-        for repo_id, repo in repos.items():
-            yield repo_id, repo
-        return
-    for repo in repos:
-        yield _get(repo, "repo_id") or _get(repo, "id"), repo
-
-
-def prune_hf_cache(info, hub_cache_root: Path, max_age_days: int, now: Optional[float] = None,
-                   remover: Callable[[Path], None] = shutil.rmtree) -> PruneReport:
-    """Prune stale snapshots of Phonon-owned repos from a ``scan_cache_dir`` result."""
+def prune_hub_cache(hub_root: Path, max_age_days: int, now: Optional[float] = None) -> PruneReport:
     report = PruneReport()
-    root = hub_cache_root.resolve()
-    cutoff = _age_cutoff(max_age_days, time.time() if now is None else now)
-    for repo_id, repo in _repo_entries(info):
-        if not _is_phonon_owned_repo(repo_id):
-            continue  # shared hub cache: never prune unrelated repos
-        for snapshot in _get(repo, "snapshots", []) or []:
-            accessed = _get(snapshot, "last_accessed_time")
-            if accessed is None or accessed >= cutoff:
+    if not hub_root.is_dir():
+        report.skipped = f"hub cache missing: {hub_root}"
+        return report
+    root = hub_root.resolve()
+    cutoff = _cutoff(max_age_days, now)
+    # One level only: matched repo dirs. Never descend into other repos.
+    for repo_dir in sorted(hub_root.glob(PHONON_REPO_GLOB)):
+        if not repo_dir.is_dir():
+            continue
+        if repo_dir.resolve().parent != root:
+            continue
+        snapshots = repo_dir / "snapshots"
+        if not snapshots.is_dir():
+            continue
+        snap_root = snapshots.resolve()
+        current = _current_revisions(repo_dir)
+        for snap in sorted(snapshots.iterdir()):
+            if not snap.is_dir() or snap.name in current:
                 continue
-            path = _snapshot_path(snapshot)
-            if path is None or not path.resolve().is_relative_to(root):
-                continue  # never delete outside the hub cache root
-            if not path.is_dir():
+            if snap.resolve().parent != snap_root:
                 continue
-            remover(path)
-            report.removed.append((str(path), int(_get(snapshot, "size_on_disk", 0) or 0)))
+            try:
+                if snap.stat().st_mtime >= cutoff:
+                    continue
+            except OSError:
+                continue
+            links = sum(1 for _ in snap.rglob("*") if _.is_file() or _.is_symlink())
+            shutil.rmtree(snap)
+            report.hub_removed.append((str(snap), links))
     return report
-
-
-def default_hub_cache_root() -> Path:
-    import os
-    hf_home = os.environ.get("HF_HOME")
-    if hf_home:
-        return Path(hf_home).expanduser() / "hub"
-    return Path.home() / ".cache" / "huggingface" / "hub"
-
-
-def scan_hf_cache(hub_cache_root: Path):
-    from huggingface_hub import scan_cache_dir  # lazy: daemon venv only
-    return scan_cache_dir(hub_cache_root)
 
 
 def prune_caches(*, enabled: bool, max_age_days: int = DEFAULT_MAX_AGE_DAYS,
                  blend_cache_dir: Path = BLEND_CACHE_DIR,
                  hub_cache_root: Optional[Path] = None,
                  health_check: Callable[[], object] = lambda: None,
-                 scanner: Callable[[Path], object] = scan_hf_cache,
                  now: Optional[float] = None) -> PruneReport:
     report = PruneReport()
     if not enabled:
@@ -150,8 +157,8 @@ def prune_caches(*, enabled: bool, max_age_days: int = DEFAULT_MAX_AGE_DAYS,
         return report
     blend = prune_blend_cache(blend_cache_dir, max_age_days, now=now)
     report.removed.extend(blend.removed)
-    root = hub_cache_root or default_hub_cache_root()
-    if root.is_dir():
-        hf = prune_hf_cache(scanner(root), root, max_age_days, now=now)
-        report.removed.extend(hf.removed)
+    hub = prune_hub_cache(hub_cache_root if hub_cache_root is not None else default_hub_root(),
+                          max_age_days, now=now)
+    report.hub_removed.extend(hub.hub_removed)
+    report.skipped = blend.skipped or hub.skipped
     return report

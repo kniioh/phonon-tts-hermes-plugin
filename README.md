@@ -147,21 +147,18 @@ proof is `hermes phonon install` followed by `hermes phonon status`.
 - Blend caches and voice-catalog caches are per-lease; `release()`
   clears the in-memory caches. The daemon Python is the service venv
   (`~/Library/Application Support/hermes-phonon-tts/.venv`, macOS).
-- Limitations: tested on macOS arm64 (Python 3.12, Hermes v1.0.8);
-  Linux untested in this build. `speed` is a soft, saturating
+- Limitations: validated on macOS arm64 (Python 3.12, Hermes v1.1.0);
+  Linux path untested in this build (service layout is code-only). `speed` is a soft, saturating
   conditioner, not a clock. Streaming is opted in (one HTTP request
   per sentence, raw PCM).
 
-## SDK / legacy registration
+## SDK registration
 
-The plugin still uses the legacy `register(ctx)` entry point and
-`requires_hermes: >=0.22.2`. The installed Hermes release has no
-importable `hermes_sdk` and no `hermes plugins manifest` /
-`validate --require-sdk`, so an SDK migration is not possible yet.
-The upstream SDK grace period is a catalog CI policy (warn, then
-reject), not an installed-runtime guarantee. Recheck the released
-SDK at submission time; migrate in its own card only if `hermes_sdk`
-imports and the validator supports it.
+The plugin declares `plugin = Plugin()` with `plugin.speech` and
+`plugin.cli_command` entries (`hermes_sdk`), and `requires_hermes:
+>=1.1.0`. `hermes plugins manifest` and
+`hermes plugins validate --install-deps --require-sdk` pass on
+Hermes v1.1.0.
 
 ## Voices
 
@@ -212,8 +209,8 @@ cosmetic: the same sentence renders byte-differently with `all` vs
 | `device` | `""` (= auto) | Where to run: `auto`, `cpu`, `metal`, `cuda`, `vulkan`. Blank = automatic. |
 | `voice_compatible` | `false` | On: the gateway turns renders into voice bubbles (Telegram-style) instead of audio attachments. |
 | `idle_evict_seconds` | `900` | Daemon idle eviction: a background sweeper evicts all resident engines after this many seconds with no render (timer sweep, up to 60 s granularity, only while engines are resident). `0` keeps engines warm (~250 MB each); `>0` trades ~1 s reload after idle for lower RSS. |
-| `prune_caches` | `false` | Opt in to a deterministic cache prune on `hermes phonon install` / `restart`, before the daemon starts: `blend-*.safetensors` older than `prune_caches_max_age_days` and HF hub snapshots not accessed within that age (via `huggingface_hub.scan_cache_dir`). Never touches the venv or a healthy daemon's loaded weights; reports paths + bytes freed. Default off. |
-| `prune_caches_max_age_days` | `30` | Only used when `prune_caches` is true. Entries older / not accessed within this many days are removed. |
+| `prune_caches` | `false` | Opt in to a deterministic cache prune on `hermes phonon install` / `restart`, before the daemon starts: `blend-*.safetensors` in the blend cache older than `prune_caches_max_age_days` by mtime, plus stale non-current HF hub snapshots of Phonon-owned repos only (`gradium/phonon-*` under the HF hub root; current `refs/*` revisions and unrelated repos are never touched). Hub removals report snapshot paths + links dropped (blob bytes are freed only when the last hardlink goes), blend removals report paths + bytes. Never touches the venv or a healthy daemon's loaded weights. Default off. |
+| `prune_caches_max_age_days` | `30` | Only used when `prune_caches` is true. Blend files older than this many days are removed. |
 
 Larger `40m` checkpoints trade memory for quality: each resident engine
 costs roughly the same per-engine runtime regardless of weight size, so
@@ -304,7 +301,7 @@ precomputed embedding, so `cfg_coef` ≠ 1.0 is dropped for blends
 Unit tests mock the daemon (no live model, no network):
 
 ```bash
-cd ~/.hermes/plugins/phonon-tts && uv run --with-requirements requirements.txt --with pytest python -m pytest tests/
+cd ~/.hermes/plugins/phonon-tts && uv run --with-requirements requirements.txt --with pytest --with pydantic python -m pytest tests/
 ```
 
 Tests: settings resolution/precedence, rewrites forwarding, voice

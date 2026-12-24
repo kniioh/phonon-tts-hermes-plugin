@@ -6,16 +6,66 @@ cache on first use). Opt in per profile with ``tts.provider: phonon``.
 
 from __future__ import annotations
 
+import contextlib
+import io
+from types import SimpleNamespace
 
-def register(ctx) -> None:
-    from .phonon_provider import PhononTTSProvider
+from hermes_sdk import CliArgument, CliResult, Plugin
 
+plugin = Plugin()
+
+
+def _setting_from(services):
     def setting(key, default=None):
-        value = ctx.get_config(key, default=default)
+        value = services.settings.get(key, default=default)
         return default if value in (None, "") else value
 
-    ctx.register_tts_provider(PhononTTSProvider(setting))
-    from .phonon_cli import make_handler, setup_parser
-    ctx.register_cli_command(name="phonon", help="Manage the local Phonon daemon",
-        setup_fn=setup_parser, handler_fn=make_handler(setting),
-        description="Install/start the always-on phonon daemon used by tts.provider: phonon.")
+    return setting
+
+
+def _phonon_factory(services):
+    from .phonon_provider import PhononTTSProvider
+
+    return PhononTTSProvider(_setting_from(services))
+
+
+plugin.speech(_phonon_factory)
+
+
+def _run_phonon(services, command, purge=False):
+    from .phonon_cli import make_handler
+
+    handler = make_handler(_setting_from(services))
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = handler(SimpleNamespace(phonon_command=command, purge=purge))
+    return buf.getvalue() or None, code
+
+
+def _cli_result(text, code):
+    return CliResult(text, code) if code else (text or None)
+
+
+@plugin.cli_command("phonon install", description="Install/start the always-on phonon daemon used by tts.provider: phonon.")
+def phonon_install(ctx, args):
+    return _cli_result(*_run_phonon(ctx.services, "install"))
+
+
+@plugin.cli_command("phonon status", description="Show the phonon daemon service and health.")
+def phonon_status(ctx, args):
+    return _cli_result(*_run_phonon(ctx.services, "status"))
+
+
+@plugin.cli_command("phonon restart", description="Restart the phonon daemon.")
+def phonon_restart(ctx, args):
+    return _cli_result(*_run_phonon(ctx.services, "restart"))
+
+
+@plugin.cli_command(
+    "phonon uninstall",
+    description="Stop the phonon daemon and remove its service.",
+    arguments=(CliArgument("--purge", flag=True, help="Also delete the environment and downloaded weights"),),
+)
+def phonon_uninstall(ctx, args):
+    return _cli_result(*_run_phonon(ctx.services, "uninstall", purge=bool(args.get("purge"))))

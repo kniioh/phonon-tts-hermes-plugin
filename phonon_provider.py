@@ -26,7 +26,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
-from agent.tts_provider import TTSProvider
+from hermes_sdk.providers import TTSProvider
 
 Setting = Callable[[str, Any], Any]
 logger = logging.getLogger(__name__)
