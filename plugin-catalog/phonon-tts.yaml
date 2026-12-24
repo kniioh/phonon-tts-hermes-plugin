@@ -8,7 +8,7 @@ description: "Local Phonon text-to-speech through the ptts Python API: tts.provi
 maintainer: kniioh
 tier: community
 category: voice
-requires_hermes: ">=0.22.2"
+requires_hermes: ">=1.1.0"
 docs_url: https://github.com/kniioh/phonon-tts-hermes-plugin#readme
 version: "0.3.1"
 readme: true
